@@ -1,7 +1,10 @@
-//! Process lifecycle and freeze/thaw backends.
+//! Process lifecycle, hysteresis freeze/thaw, and cgroup v2 resource-budget backends.
 //!
 //! Primary host backend: [`CgroupV2Controller`] (rootless delegated cgroup v2:
-//! `cgroup.procs`, `cgroup.freeze`, `cgroup.kill`).
+//! migrates supervisor into `taut-supervisor/` to satisfy Linux's "no internal processes"
+//! rule, enables `+cpu +memory +pids`, enforces `memory.max` / `pids.max` / `cpu.max`,
+//! reads `memory.current` & `memory.events` for OOM detection, and uses `cgroup.freeze`
+//! / `cgroup.kill`).
 //!
 //! Explicit test/sandbox fallback: [`SignalGroupController`] (process-group
 //! `SIGSTOP`/`SIGCONT`/`SIGTERM`/`SIGKILL` when cgroupfs is read-only).
@@ -10,16 +13,27 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::canvas::ResourceLimits;
 use crate::linux;
 
 pub trait ProcessController {
-    fn attach(&mut self, node: &str, pid: u32) -> io::Result<()>;
+    fn attach(&mut self, node: &str, pid: u32, limits: &ResourceLimits) -> io::Result<()>;
     fn freeze(&mut self, node: &str, pid: u32) -> io::Result<()>;
     fn thaw(&mut self, node: &str, pid: u32) -> io::Result<()>;
     fn terminate(&mut self, node: &str, pid: u32) -> io::Result<()>;
     fn kill(&mut self, node: &str, pid: u32) -> io::Result<()>;
     fn cleanup(&mut self, node: &str) -> io::Result<()>;
     fn backend_name(&self) -> &'static str;
+
+    /// Check whether `node`'s cgroup recorded an OOM kill (`memory.events`: `oom_kill > 0`).
+    fn check_oom_killed(&self, _node: &str) -> bool {
+        false
+    }
+
+    /// Return current memory usage in bytes (`memory.current`), if supported.
+    fn memory_current(&self, _node: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// Rootless cgroup v2 controller operating under a user-owned delegated cgroup directory
@@ -27,9 +41,15 @@ pub trait ProcessController {
 #[derive(Debug, Clone)]
 pub struct CgroupV2Controller {
     root: PathBuf,
+    enabled_controllers: Vec<String>,
 }
 
 impl CgroupV2Controller {
+    /// Initialize a rootless cgroup v2 subtree.
+    ///
+    /// Satisfies Linux's "no internal processes" rule by:
+    /// 1. Creating `<root>/taut-supervisor/` and moving the supervisor's own PID into it.
+    /// 2. Enabling available `cpu`, `memory`, `pids` controllers in `<root>/cgroup.subtree_control`.
     pub fn new(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
         if !root.is_dir() {
@@ -38,7 +58,52 @@ impl CgroupV2Controller {
                 format!("cgroup root does not exist: {}", root.display()),
             ));
         }
-        Ok(Self { root })
+
+        let mut enabled_controllers = Vec::new();
+        let controllers_path = root.join("cgroup.controllers");
+        if let Ok(avail) = fs::read_to_string(&controllers_path) {
+            let wanted: Vec<&str> = ["cpu", "memory", "pids"]
+                .into_iter()
+                .filter(|c| avail.split_whitespace().any(|tok| tok == *c))
+                .collect();
+
+            if !wanted.is_empty() {
+                // Move supervisor PID into a sibling leaf cgroup so `<root>` has no internal processes.
+                let sup_dir = root.join("taut-supervisor");
+                fs::create_dir_all(&sup_dir)?;
+                let _ = fs::write(
+                    sup_dir.join("cgroup.procs"),
+                    format!("{}\n", std::process::id()),
+                );
+
+                // Enable each desired controller in `<root>/cgroup.subtree_control`.
+                let sub_path = root.join("cgroup.subtree_control");
+                let enable_str = wanted
+                    .iter()
+                    .map(|c| format!("+{c}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if fs::write(&sub_path, format!("{enable_str}\n")).is_ok() {
+                    enabled_controllers = wanted.into_iter().map(ToString::to_string).collect();
+                } else {
+                    // Best-effort per-controller fallback if one controller cannot be enabled.
+                    for c in wanted {
+                        if fs::write(&sub_path, format!("+{c}\n")).is_ok() {
+                            enabled_controllers.push(c.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            root,
+            enabled_controllers,
+        })
+    }
+
+    pub fn enabled_controllers(&self) -> &[String] {
+        &self.enabled_controllers
     }
 
     fn node_dir(&self, node: &str) -> PathBuf {
@@ -52,9 +117,27 @@ impl CgroupV2Controller {
 }
 
 impl ProcessController for CgroupV2Controller {
-    fn attach(&mut self, node: &str, pid: u32) -> io::Result<()> {
+    fn attach(&mut self, node: &str, pid: u32, limits: &ResourceLimits) -> io::Result<()> {
         let dir = self.node_dir(node);
         fs::create_dir_all(&dir)?;
+
+        // Apply resource budgets BEFORE attaching the process (Poka-Yoke).
+        if let Some(mem_bytes) = limits.memory_max {
+            fs::write(dir.join("memory.max"), format!("{mem_bytes}\n"))?;
+            // Also cap swap to 0 if memory.swap.max exists so memory_max triggers real OOM
+            // instead of silently thrashing swap.
+            let swap_path = dir.join("memory.swap.max");
+            if swap_path.exists() {
+                let _ = fs::write(swap_path, "0\n");
+            }
+        }
+        if let Some(pids) = limits.pids_max {
+            fs::write(dir.join("pids.max"), format!("{pids}\n"))?;
+        }
+        if let Some((quota, period)) = limits.cpu_max {
+            fs::write(dir.join("cpu.max"), format!("{quota} {period}\n"))?;
+        }
+
         fs::write(dir.join("cgroup.procs"), format!("{pid}\n"))
     }
 
@@ -71,7 +154,6 @@ impl ProcessController for CgroupV2Controller {
     }
 
     fn kill(&mut self, node: &str, pid: u32) -> io::Result<()> {
-        // Prefer kernel-atomic cgroup.kill (Linux 5.14+), fall back to process-group SIGKILL.
         match self.write_control(node, "cgroup.kill", "1\n") {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -93,6 +175,34 @@ impl ProcessController for CgroupV2Controller {
     fn backend_name(&self) -> &'static str {
         "cgroup-v2"
     }
+
+    fn check_oom_killed(&self, node: &str) -> bool {
+        let path = self.node_dir(node).join("memory.events");
+        let Ok(content) = fs::read_to_string(path) else {
+            return false;
+        };
+        parse_oom_kill_events(&content) > 0
+    }
+
+    fn memory_current(&self, node: &str) -> Option<u64> {
+        let path = self.node_dir(node).join("memory.current");
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+}
+
+/// Parse `oom_kill` + `oom_group_kill` counters from Linux cgroup v2 `memory.events`.
+pub fn parse_oom_kill_events(content: &str) -> u64 {
+    let mut total = 0u64;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(key), Some(val)) = (parts.next(), parts.next())
+            && (key == "oom_kill" || key == "oom_group_kill")
+            && let Ok(n) = val.parse::<u64>()
+        {
+            total += n;
+        }
+    }
+    total
 }
 
 /// Explicit fallback controller using process-group signals (`setsid` + `kill(-pgid, ...)`).
@@ -101,7 +211,7 @@ impl ProcessController for CgroupV2Controller {
 pub struct SignalGroupController;
 
 impl ProcessController for SignalGroupController {
-    fn attach(&mut self, _node: &str, _pid: u32) -> io::Result<()> {
+    fn attach(&mut self, _node: &str, _pid: u32, _limits: &ResourceLimits) -> io::Result<()> {
         Ok(())
     }
 
@@ -138,7 +248,7 @@ fn ignore_esrch(res: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Inspect a candidate cgroup directory to check if it looks writable (has `cgroup.procs` and allows mkdir).
+/// Inspect a candidate cgroup directory to check if it allows creating child cgroups.
 pub fn probe_cgroup_root(root: &Path) -> io::Result<()> {
     let probe_dir = root.join(format!("taut-probe-{}", std::process::id()));
     fs::create_dir(&probe_dir)?;
@@ -151,26 +261,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cgroup_v2_controller_writes_expected_control_files() {
+    fn cgroup_v2_migrates_supervisor_enables_controllers_and_applies_limits() {
         let tmp = std::env::temp_dir().join(format!("taut-cg-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
 
         let mut cg = CgroupV2Controller::new(&tmp).unwrap();
-        cg.attach("worker", 12345).unwrap();
+        assert_eq!(cg.enabled_controllers(), &["cpu", "memory", "pids"]);
+        assert_eq!(
+            fs::read_to_string(tmp.join("taut-supervisor/cgroup.procs")).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.join("cgroup.subtree_control")).unwrap(),
+            "+cpu +memory +pids\n"
+        );
+
+        let limits = ResourceLimits {
+            memory_max: Some(32 * 1024 * 1024),
+            pids_max: Some(16),
+            cpu_max: Some((50_000, 100_000)),
+        };
+        cg.attach("worker", 12345, &limits).unwrap();
         let node_dir = tmp.join("taut-worker");
-        assert_eq!(fs::read_to_string(node_dir.join("cgroup.procs")).unwrap(), "12345\n");
+        assert_eq!(
+            fs::read_to_string(node_dir.join("memory.max")).unwrap(),
+            "33554432\n"
+        );
+        assert_eq!(fs::read_to_string(node_dir.join("pids.max")).unwrap(), "16\n");
+        assert_eq!(
+            fs::read_to_string(node_dir.join("cpu.max")).unwrap(),
+            "50000 100000\n"
+        );
+        assert_eq!(
+            fs::read_to_string(node_dir.join("cgroup.procs")).unwrap(),
+            "12345\n"
+        );
+
+        // Verify memory.events OOM parsing and memory.current readback.
+        fs::write(
+            node_dir.join("memory.events"),
+            "low 0\nhigh 0\nmax 4\noom 1\noom_kill 1\noom_group_kill 0\n",
+        )
+        .unwrap();
+        fs::write(node_dir.join("memory.current"), "4194304\n").unwrap();
+        assert!(cg.check_oom_killed("worker"));
+        assert_eq!(cg.memory_current("worker"), Some(4_194_304));
 
         cg.freeze("worker", 12345).unwrap();
-        assert_eq!(fs::read_to_string(node_dir.join("cgroup.freeze")).unwrap(), "1\n");
-
+        assert_eq!(
+            fs::read_to_string(node_dir.join("cgroup.freeze")).unwrap(),
+            "1\n"
+        );
         cg.thaw("worker", 12345).unwrap();
-        assert_eq!(fs::read_to_string(node_dir.join("cgroup.freeze")).unwrap(), "0\n");
-
+        assert_eq!(
+            fs::read_to_string(node_dir.join("cgroup.freeze")).unwrap(),
+            "0\n"
+        );
         cg.kill("worker", 12345).unwrap();
-        assert_eq!(fs::read_to_string(node_dir.join("cgroup.kill")).unwrap(), "1\n");
+        assert_eq!(
+            fs::read_to_string(node_dir.join("cgroup.kill")).unwrap(),
+            "1\n"
+        );
 
-        // Remove simulated files before testing cleanup rmdir.
         let _ = fs::remove_dir_all(&tmp);
     }
 }

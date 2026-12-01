@@ -1,0 +1,30 @@
+# Taut P2.1 Demo Canvas — Real Rootless cgroup v2 Resource Budgets & OOM -> Andon
+#
+# Terminal 1 (on Ubuntu with delegated cgroup v2):
+#   systemd-run --user --scope -p Delegate=yes -- \
+#     ./target/debug/taut daemon examples/budget.canvas --sock /tmp/taut-budget.sock
+#
+# Terminal 2:
+#   ./target/debug/taut status --sock /tmp/taut-budget.sock
+#   # Trigger a real Linux kernel cgroup v2 OOM kill (hog tries to allocate 48M under 16M cap!):
+#   ./target/debug/taut pin hog --sock /tmp/taut-budget.sock
+#   ./target/debug/taut andon --sock /tmp/taut-budget.sock
+#   ./target/debug/taut status --sock /tmp/taut-budget.sock
+#   ./target/debug/taut andon-clear --sock /tmp/taut-budget.sock
+#   ./target/debug/taut shutdown --sock /tmp/taut-budget.sock
+
+node: store
+cmd: ./target/debug/demo_node stateful-service
+state_dir: /tmp/taut-budget-state
+pulls: none
+pinned: true
+memory_max: 64M
+pids_max: 16
+cpu_max: 50%
+
+node: hog
+cmd: ./target/debug/demo_node alloc-mb 48
+pulls: none
+pinned: false
+memory_max: 16M
+pids_max: 8

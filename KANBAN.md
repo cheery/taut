@@ -12,20 +12,21 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — Phase 1 complete: all 5 Lean pillars implemented & verified end-to-end! Ready for Phase 2 planning.)*
+*(Empty — P2.1 verified in-sandbox; ready for live Ubuntu OOM→Andon verification, commit, and P2.2 `taut-shim`.)*
 
 ---
 
-## Ready (Next Pull — Phase 2 Candidates)
+## Ready (Next Pull — Phase 2 Track A→B)
 
-- [ ] **Phase 2 Scoping (ADR 0003)**: Decide the first real-world workload running on Taut (e.g., an MCP/AI-agent tool harness component, a `llama.cpp` pull-activated inference node, or a Lingua Franca Reactor runtime bridge) and revisit deferred choices (IPC card schema / immutable tool packaging via Nix or OCI).
-- [ ] **Rootless cgroup v2 Resource Limits (`memory.max` / `cpu.max` / `pids.max`)**: Move supervisor into a sibling `taut-supervisor/` leaf cgroup to satisfy Linux's "no internal processes" rule and enforce per-node resource budgets declaratively in Canvas cards.
-- [ ] **Multi-Node Atomic Transactions**: Snapshot & roll back a declared subgraph of Local-Stateful nodes together in a single transaction.
+- [ ] **P2.2 — `taut-shim` Adapter Component**: Reusable Taut-native wrapper component bridging `TAUT_CTRL_FD` to unmodified Linux binaries (one-shot tools and socket/HTTP daemons like `llama-server`) without bloating Taut core.
+- [ ] **P2.3 — Multi-Node Atomic Transactions & Real-World Pull Demo**: Subgraph `TX_BEGIN`/`TX_ROLLBACK` + first real workload / agent bridge running on Taut.
 
 ---
 
 ## Done (Verified)
 
+- [x] **P2.1 — Rootless cgroup v2 Resource Budgets & OOM→Andon**: Upgraded [`CgroupV2Controller`](src/freezer.rs) to migrate supervisor into `taut-supervisor/` ("no internal processes" rule), enable `+cpu +memory +pids`, apply `memory.max` (+ `memory.swap.max = 0`), `pids.max`, and `cpu.max` before attaching PIDs, expose `memory_current` in `STATUS`, and detect `memory.events` (`oom_kill`) → `OomKilled` + automatic Andon halt. Verified 24/24 tests including [`tests/p2_1_resource_budgets.rs`](tests/p2_1_resource_budgets.rs).
+- [x] **ADR 0003 — Phase 2 Direction (Track A→B)**: Recorded [`0003-phase2-resource-budgets-and-shim-boundary.md`](docs/decisions/0003-phase2-resource-budgets-and-shim-boundary.md).
 - [x] **Spike 7 — Kanban WIP Limit on Canvas Roots**: Added `canvas:` header card (`max_pinned: N`), `--max-pinned <n>`, live `WIP <n|unlimited>` (`taut wip`), static + runtime root WIP enforcement (pulled dependencies belong to their root and do not consume WIP slots), `WipLimitHit` events, and `wip: cur/max` in `STATUS`. Verified 22/22 tests including [`tests/spike7_kanban_wip.rs`](tests/spike7_kanban_wip.rs).
 - [x] **Spike 6 — Andon Cord & External-Effect Gating**: Implemented `AndonState`, manual (`ANDON_PULL`), component-initiated (`TautClient::pull_andon`), and automatic (`andon_on_crash`, `andon_on_reject`) stop-the-line halts freezing all running nodes in place, pausing cooldown timers, gating new `PIN`/`PULL`/`TX_BEGIN`/`RELOAD` while keeping inspection/snapshot/rollback open, and resuming same PIDs on `ANDON_CLEAR`. Verified 20/20 tests including [`tests/spike6_andon_cord.rs`](tests/spike6_andon_cord.rs).
 - [x] **Spike 5 — Multi-Hop Transitive Pull, Cycle Guard & Reactor Semantics**: Added static DAG validation & Reactor topological levels (`pulls:` in [`src/canvas.rs`](src/canvas.rs), quoted `cmd:` args), runtime active-lease DAG cycle detection (`c -> a -> b -> c` rejected without refcount deadlock), manifest pull ACL enforcement (`pulls: none`), `PullRejected` events, `GRAPH` introspection (`taut graph`), and `demo_node relay`. Verified 18/18 tests including [`tests/spike5_transitive_graph.rs`](tests/spike5_transitive_graph.rs).

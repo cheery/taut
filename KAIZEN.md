@@ -84,3 +84,13 @@ Append-only record of verified learnings, invalidated assumptions, environment f
 - **Design principle validated**: Kanban WIP limits bound **pinned Canvas roots** (active top-level work items), NOT transitively pulled dependencies — so one pinned agent task pulling 2–3 helper services still counts as WIP = 1.
 - **Phase 1 milestone**: All 5 founding Lean pillars (Pull/Canvas GC + Hysteresis, Poka-Yoke Landlock + Transactions, Kaizen Journal + Time-Travel, Andon Cord, Kanban WIP Limits) are implemented in zero-dependency Rust (`rustc 1.97.1`) and verified by **22/22 passing tests** (10 unit + 12 real-process integration tests) plus live Ubuntu 26.04 rootless `cgroup v2` + Landlock ABI 8 runs.
 - **Process Kaizen reflection**: Single-file `KANBAN.md` with strict WIP=1 worked smoothly through all 7 vertical slices in Session 1 without friction or stale board cards; keep this structure for Phase 2.
+
+## 2026-12-01 — Session 1 (cont.): Phase 2 Kickoff (ADR 0003 + P2.1 Verified)
+
+- **Decision locked**: Recorded [`0003-phase2-resource-budgets-and-shim-boundary.md`](docs/decisions/0003-phase2-resource-budgets-and-shim-boundary.md) committing Phase 2 to Track A→B (`cgroup v2` budgets → `taut-shim` adapter → real-world pull workloads/agent bridge).
+- **What we built in P2.1**:
+  - Declarative `memory_max` (`64M`/`512K`/`1G`), `pids_max`, `cpu_max` (`50%` or `quota period`) in [`src/canvas.rs`](src/canvas.rs).
+  - [`CgroupV2Controller::new`](src/freezer.rs) migrates supervisor PID into `<root>/taut-supervisor/cgroup.procs` before writing `+cpu +memory +pids` to `<root>/cgroup.subtree_control` (Linux "no internal processes" rule).
+  - `attach` writes `memory.max` (+ `memory.swap.max = 0` to prevent silent swap thrashing), `pids.max`, and `cpu.max` *before* moving the child PID into `cgroup.procs`.
+  - `reap_node` reads `memory.events` (`oom_kill` / `oom_group_kill`) *before* `cleanup` removes the cgroup dir, emitting `OomKilled` and automatically pulling Andon.
+- **Test suite**: 24/24 passing (11 unit + 13 real-process integration tests), zero warnings; ready for live Ubuntu OOM verification via [`examples/budget.canvas`](examples/budget.canvas).

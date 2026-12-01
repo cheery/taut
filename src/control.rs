@@ -136,6 +136,16 @@ pub fn format_event_card(seq: usize, ev: &SupervisorEvent) -> String {
                 "seq: {seq}\nevent: wip_limit_hit\nnode: {node}\ncurrent: {current}\nlimit: {limit}"
             )
         }
+        SupervisorEvent::OomKilled {
+            node,
+            pid,
+            memory_max,
+        } => {
+            let lim = memory_max
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            format!("seq: {seq}\nevent: oom_killed\nnode: {node}\npid: {pid}\nmemory_max: {lim}")
+        }
     }
 }
 

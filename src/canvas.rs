@@ -1,23 +1,20 @@
 //! Declarative Canvas graph definition, card-based parser, and static DAG validation.
 //!
-//! A Canvas file lists nodes as blank-line-separated text cards:
+//! A Canvas file lists an optional Canvas header card (`canvas:` / `max_pinned:`)
+//! followed by blank-line-separated node cards:
 //!
 //! ```text
+//! canvas: default
+//! max_pinned: 2
+//!
 //! node: store
 //! cmd: ./demo_node stateful-service
 //! state_dir: /tmp/taut-store
 //! pulls: none
+//! memory_max: 64M
+//! pids_max: 16
+//! cpu_max: 50%
 //! cooldown_ms: 500
-//!
-//! node: relay
-//! cmd: ./demo_node relay store
-//! pulls: store
-//! cooldown_ms: 200
-//!
-//! node: a
-//! cmd: ./demo_node client relay oneshot
-//! pulls: relay
-//! pinned: true
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +29,22 @@ pub enum SandboxMode {
     Landlock,
     /// Explicitly disable Landlock confinement.
     Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResourceLimits {
+    /// Maximum memory in bytes (`memory.max`).
+    pub memory_max: Option<u64>,
+    /// Maximum number of processes/threads (`pids.max`).
+    pub pids_max: Option<u64>,
+    /// CPU quota and period in microseconds (`cpu.max`: `(quota_us, period_us)`).
+    pub cpu_max: Option<(u64, u64)>,
+}
+
+impl ResourceLimits {
+    pub fn is_empty(&self) -> bool {
+        self.memory_max.is_none() && self.pids_max.is_none() && self.cpu_max.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +70,8 @@ pub struct NodeSpec {
     pub andon_on_crash: bool,
     /// Automatically pull the Canvas Andon cord if this node triggers a PullRejected violation.
     pub andon_on_reject: bool,
+    /// Optional cgroup v2 resource limits (`memory.max`, `pids.max`, `cpu.max`).
+    pub limits: ResourceLimits,
 }
 
 impl NodeSpec {
@@ -76,6 +91,7 @@ impl NodeSpec {
             pulls: None,
             andon_on_crash: false,
             andon_on_reject: false,
+            limits: ResourceLimits::default(),
         }
     }
 }
@@ -128,7 +144,9 @@ impl Canvas {
                 for target in targets {
                     if !self.nodes.contains_key(target) {
                         return Err(ParseError {
-                            message: format!("node '{name}' declares pull of unknown node '{target}'"),
+                            message: format!(
+                                "node '{name}' declares pull of unknown node '{target}'"
+                            ),
                         });
                     }
                     if target == name {
@@ -140,7 +158,6 @@ impl Canvas {
             }
         }
 
-        // Compute levels via DFS with 3-color cycle detection.
         let mut levels: BTreeMap<String, usize> = BTreeMap::new();
         let mut visiting: Vec<String> = Vec::new();
         let mut visited: BTreeSet<String> = BTreeSet::new();
@@ -154,7 +171,7 @@ impl Canvas {
         Ok(levels)
     }
 
-    /// Parse and statically validate a declarative Canvas file consisting of blank-line-separated node cards.
+    /// Parse and statically validate a declarative Canvas file consisting of blank-line-separated cards.
     pub fn parse(input: &str) -> Result<Self, ParseError> {
         let mut canvas = Self::new();
         let mut current_lines: Vec<&str> = Vec::new();
@@ -281,6 +298,7 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let mut pulls: Option<Vec<String>> = None;
     let mut andon_on_crash = false;
     let mut andon_on_reject = false;
+    let mut limits = ResourceLimits::default();
 
     for line in lines {
         let (key, val) = line.split_once(':').ok_or_else(|| ParseError {
@@ -377,6 +395,23 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
             "andon_on_reject" => {
                 andon_on_reject = parse_bool("andon_on_reject", val)?;
             }
+            "memory_max" => {
+                limits.memory_max = Some(parse_byte_size(val)?);
+            }
+            "pids_max" => {
+                let n: u64 = val.parse().map_err(|_| ParseError {
+                    message: format!("invalid integer for pids_max: '{val}'"),
+                })?;
+                if n == 0 {
+                    return Err(ParseError {
+                        message: "pids_max must be >= 1".to_string(),
+                    });
+                }
+                limits.pids_max = Some(n);
+            }
+            "cpu_max" => {
+                limits.cpu_max = Some(parse_cpu_max(val)?);
+            }
             other => {
                 return Err(ParseError {
                     message: format!("unknown field '{other}'"),
@@ -407,6 +442,7 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         pulls,
         andon_on_crash,
         andon_on_reject,
+        limits,
     })
 }
 
@@ -418,6 +454,71 @@ fn parse_bool(field: &str, val: &str) -> Result<bool, ParseError> {
             message: format!("invalid boolean for {field}: '{other}'"),
         }),
     }
+}
+
+/// Parse a byte size like `64M`, `512K`, `2G`, or raw byte integer.
+pub fn parse_byte_size(val: &str) -> Result<u64, ParseError> {
+    let s = val.trim();
+    if s.is_empty() {
+        return Err(ParseError {
+            message: "empty memory_max value".to_string(),
+        });
+    }
+    let (num_str, mult) = match s.as_bytes().last().copied() {
+        Some(b'K' | b'k') => (&s[..s.len() - 1], 1024u64),
+        Some(b'M' | b'm') => (&s[..s.len() - 1], 1024 * 1024),
+        Some(b'G' | b'g') => (&s[..s.len() - 1], 1024 * 1024 * 1024),
+        _ => (s, 1u64),
+    };
+    let n: u64 = num_str.parse().map_err(|_| ParseError {
+        message: format!("invalid memory_max '{val}' (expected e.g. 64M, 512K, 1G, or bytes)"),
+    })?;
+    if n == 0 {
+        return Err(ParseError {
+            message: "memory_max must be > 0".to_string(),
+        });
+    }
+    n.checked_mul(mult).ok_or_else(|| ParseError {
+        message: format!("memory_max overflow: '{val}'"),
+    })
+}
+
+/// Parse `cpu_max` as either a percentage (`50%`, `200%`) or explicit `<quota_us> <period_us>`.
+pub fn parse_cpu_max(val: &str) -> Result<(u64, u64), ParseError> {
+    let s = val.trim();
+    if let Some(pct_str) = s.strip_suffix('%') {
+        let pct: u64 = pct_str.trim().parse().map_err(|_| ParseError {
+            message: format!("invalid cpu_max percentage '{val}'"),
+        })?;
+        if pct == 0 {
+            return Err(ParseError {
+                message: "cpu_max percentage must be >= 1%".to_string(),
+            });
+        }
+        let period = 100_000u64;
+        let quota = pct.checked_mul(1_000).ok_or_else(|| ParseError {
+            message: format!("cpu_max overflow: '{val}'"),
+        })?;
+        return Ok((quota, period));
+    }
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() == 2 {
+        let quota: u64 = parts[0].parse().map_err(|_| ParseError {
+            message: format!("invalid cpu_max quota in '{val}'"),
+        })?;
+        let period: u64 = parts[1].parse().map_err(|_| ParseError {
+            message: format!("invalid cpu_max period in '{val}'"),
+        })?;
+        if quota == 0 || period == 0 {
+            return Err(ParseError {
+                message: "cpu_max quota and period must be > 0".to_string(),
+            });
+        }
+        return Ok((quota, period));
+    }
+    Err(ParseError {
+        message: format!("invalid cpu_max '{val}' (expected e.g. '50%' or '50000 100000')"),
+    })
 }
 
 fn split_cmd_args(input: &str) -> Result<Vec<String>, ParseError> {
@@ -520,5 +621,21 @@ pinned: true
 "#;
         let err = Canvas::parse(src).unwrap_err();
         assert!(err.message.contains("exceed canvas max_pinned"), "{err}");
+    }
+
+    #[test]
+    fn parses_resource_limits() {
+        let src = r#"
+node: bounded
+cmd: /bin/true
+memory_max: 64M
+pids_max: 16
+cpu_max: 50%
+"#;
+        let canvas = Canvas::parse(src).expect("parse limits");
+        let l = canvas.nodes["bounded"].limits;
+        assert_eq!(l.memory_max, Some(64 * 1024 * 1024));
+        assert_eq!(l.pids_max, Some(16));
+        assert_eq!(l.cpu_max, Some((50_000, 100_000)));
     }
 }

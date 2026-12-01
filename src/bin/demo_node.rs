@@ -73,6 +73,21 @@ fn main() -> io::Result<()> {
             let code: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(42);
             std::process::exit(code);
         }
+        "alloc-mb" => {
+            let mb: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(48);
+            // Touch every 4KB page so Linux commits physical RSS against cgroup memory.max.
+            let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(mb);
+            for i in 0..mb {
+                let mut buf = vec![0u8; 1024 * 1024];
+                for page in (0..buf.len()).step_by(4096) {
+                    buf[page] = (i & 0xff) as u8;
+                }
+                std::hint::black_box(&buf);
+                blocks.push(buf);
+            }
+            std::hint::black_box(&blocks);
+            Ok(())
+        }
         other => {
             eprintln!("unknown mode '{other}'");
             std::process::exit(2);

@@ -65,6 +65,7 @@ pub enum SupervisorEvent {
     AndonPulled { source: String, reason: String, frozen_nodes: Vec<String> },
     AndonCleared { resumed_nodes: Vec<String> },
     WipLimitHit { node: String, current: usize, limit: usize },
+    OomKilled { node: String, pid: u32, memory_max: Option<u64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -677,6 +678,18 @@ impl<C: ProcessController> Supervisor<C> {
             lines.push(format!("leases: {}", node.inbound_leases.len()));
             if let Some(ref sd) = node.spec.state_dir {
                 lines.push(format!("state_dir: {}", sd.display()));
+            }
+            if let Some(mem) = node.spec.limits.memory_max {
+                lines.push(format!("memory_max: {mem}"));
+            }
+            if let Some(cur) = self.controller.memory_current(&node.spec.name) {
+                lines.push(format!("memory_current: {cur}"));
+            }
+            if let Some(pids) = node.spec.limits.pids_max {
+                lines.push(format!("pids_max: {pids}"));
+            }
+            if let Some((q, p)) = node.spec.limits.cpu_max {
+                lines.push(format!("cpu_max: {q} {p}"));
             }
             if let Some(tx) = self.active_tx.get(&node.spec.name) {
                 lines.push(format!("tx: {} (base={})", tx.id, tx.base_snap));
@@ -1317,7 +1330,8 @@ impl<C: ProcessController> Supervisor<C> {
 
         let pidfd = linux::pidfd_open(pid)?;
         let name = self.nodes[idx].spec.name.clone();
-        self.controller.attach(&name, pid)?;
+        let limits = self.nodes[idx].spec.limits;
+        self.controller.attach(&name, pid, &limits)?;
 
         self.nodes[idx].ctrl_fd = Some(sup_ctrl);
         self.nodes[idx].pidfd = Some(pidfd);
@@ -1580,8 +1594,12 @@ impl<C: ProcessController> Supervisor<C> {
         match linux::try_reap(pid) {
             Ok(Some(status)) => {
                 let name = self.nodes[idx].spec.name.clone();
-                let trigger_andon =
+                let memory_max = self.nodes[idx].spec.limits.memory_max;
+                // Check cgroup memory.events BEFORE cleanup removes the node's cgroup dir!
+                let oom_killed = self.controller.check_oom_killed(&name);
+                let trigger_crash_andon =
                     !was_stopping && status != 0 && self.nodes[idx].spec.andon_on_crash;
+
                 self.nodes[idx].ctrl_fd = None;
                 self.nodes[idx].pidfd = None;
                 self.nodes[idx].state = NodeState::Stopped;
@@ -1589,12 +1607,27 @@ impl<C: ProcessController> Supervisor<C> {
                 // Unpin on unexpected crash so we don't spin-loop restarting (Andon principle).
                 self.nodes[idx].pinned = false;
                 let _ = self.controller.cleanup(&name);
+
+                if oom_killed {
+                    self.events.push(SupervisorEvent::OomKilled {
+                        node: name.clone(),
+                        pid,
+                        memory_max,
+                    });
+                }
                 self.events.push(SupervisorEvent::Exited {
                     node: name.clone(),
                     pid,
                     status,
                 });
-                if trigger_andon {
+
+                if oom_killed {
+                    let msg = match memory_max {
+                        Some(bytes) => format!("cgroup OOM kill (memory_max={bytes})"),
+                        None => "cgroup OOM kill".to_string(),
+                    };
+                    let _ = self.pull_andon(&name, &msg);
+                } else if trigger_crash_andon {
                     let _ = self.pull_andon(
                         &name,
                         &format!("unexpected crash (wait_status={status})"),

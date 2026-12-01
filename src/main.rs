@@ -3,7 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use taut::canvas::Canvas;
+use taut::canvas::{Canvas, ResourceLimits};
 use taut::control::{default_socket_path, open_watch, recv_watch_card, send_command};
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
 use taut::journal::Journal;
@@ -209,8 +209,12 @@ where
     F: FnOnce(BoxController) -> io::Result<()>,
 {
     if let Some(cg_root) = cgroup_arg.or_else(detect_writable_cgroup_root) {
-        eprintln!("[taut] freezer backend: cgroup-v2 ({})", cg_root.display());
-        let controller = CgroupV2Controller::new(cg_root)?;
+        let controller = CgroupV2Controller::new(&cg_root)?;
+        eprintln!(
+            "[taut] freezer backend: cgroup-v2 ({}, controllers={:?})",
+            cg_root.display(),
+            controller.enabled_controllers()
+        );
         f(BoxController::Cgroup(controller))
     } else {
         eprintln!(
@@ -226,10 +230,10 @@ enum BoxController {
 }
 
 impl ProcessController for BoxController {
-    fn attach(&mut self, node: &str, pid: u32) -> io::Result<()> {
+    fn attach(&mut self, node: &str, pid: u32, limits: &ResourceLimits) -> io::Result<()> {
         match self {
-            BoxController::Cgroup(c) => c.attach(node, pid),
-            BoxController::Signal(s) => s.attach(node, pid),
+            BoxController::Cgroup(c) => c.attach(node, pid, limits),
+            BoxController::Signal(s) => s.attach(node, pid, limits),
         }
     }
     fn freeze(&mut self, node: &str, pid: u32) -> io::Result<()> {
@@ -266,6 +270,18 @@ impl ProcessController for BoxController {
         match self {
             BoxController::Cgroup(c) => c.backend_name(),
             BoxController::Signal(s) => s.backend_name(),
+        }
+    }
+    fn check_oom_killed(&self, node: &str) -> bool {
+        match self {
+            BoxController::Cgroup(c) => c.check_oom_killed(node),
+            BoxController::Signal(s) => s.check_oom_killed(node),
+        }
+    }
+    fn memory_current(&self, node: &str) -> Option<u64> {
+        match self {
+            BoxController::Cgroup(c) => c.memory_current(node),
+            BoxController::Signal(s) => s.memory_current(node),
         }
     }
 }
