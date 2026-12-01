@@ -53,3 +53,12 @@ Append-only record of verified learnings, invalidated assumptions, environment f
 - **What we built in Spike 3**: Owner-only (`0600`) `AF_UNIX` `SOCK_SEQPACKET` control plane ([`src/control.rs`](src/control.rs)) integrated directly into `Supervisor::step()`'s single-threaded `poll()` loop (`pending_clients` + `watchers` never block the supervisor), hot `RELOAD` diff reconciliation preserving untouched running PIDs, `SIGINT`/`SIGTERM` clean daemon shutdown, and CLI commands (`daemon`, `status`, `pin`, `unpin`, `reload`, `events`, `watch`, `shutdown`).
 - **Concurrency catch**: Upgrading `demo_node stateful-service` from a single-peer loop to `poll()` over `[ctrl_fd, peers...]` enabled multiple concurrent pullers (`worker` holding a lease while hot-reloaded `c` pulls `store` simultaneously) — good pattern for all Taut-native services going forward.
 - **Test suite**: 12/12 passing (6 unit + 6 real-process integration tests) in ~1.3s with zero external crates.
+
+## 2026-12-01 — Session 1 (cont.): Spike 4 Verified (Kaizen Journal & Transactional Snapshots)
+
+- **What we built**: Append-only plain-text card journal ([`src/journal.rs`](src/journal.rs)), rootless filesystem-agnostic atomic `SnapshotStore` ([`src/snapshot.rs`](src/snapshot.rs)), freeze-consistent `create_snapshot()`, safe-stop `restore_snapshot()`, and WIP=1 transactional `tx_begin`/`tx_commit`/`tx_rollback` in [`src/supervisor.rs`](src/supervisor.rs) + CLI (`--log`, `--snapshots`, `snapshot`, `snapshots`, `restore`, `tx-begin`, `tx-commit`, `tx-rollback`, `journal`).
+- **Key Poka-Yoke invariants verified**:
+  - Snapshotting a running node briefly freezes it (`cgroup.freeze`/`SIGSTOP`) for point-in-time consistency, then thaws it cleanly — works on `ext4` with zero root/Btrfs/userns requirements.
+  - Restoring a snapshot always stops & reaps any live instance first so stale in-memory state cannot overwrite restored disk state, and uses sibling staging + directory rename swap so failed restores never corrupt existing state.
+  - Active transactions enforce WIP=1 per node (`tx_begin` rejects overlapping dirty transactions).
+- **Test suite**: 15/15 passing (8 unit + 7 real-process integration tests) in ~1.65s with zero external crates.

@@ -2,6 +2,8 @@ pub mod canvas;
 pub mod client;
 pub mod control;
 pub mod freezer;
+pub mod journal;
 pub mod landlock;
 pub mod linux;
+pub mod snapshot;
 pub mod supervisor;

@@ -6,6 +6,7 @@ use std::time::Duration;
 use taut::canvas::Canvas;
 use taut::control::{default_socket_path, open_watch, recv_watch_card, send_command};
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
+use taut::journal::Journal;
 use taut::linux;
 use taut::supervisor::Supervisor;
 
@@ -13,62 +14,84 @@ fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("run") => {
-            let canvas_path = require_arg(&args, 2, "taut run <canvas_file> [--cgroup-root <dir>]")?;
+            let canvas_path = require_arg(
+                &args,
+                2,
+                "taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]",
+            )?;
             let cgroup_arg = parse_flag(&args[3..], "--cgroup-root").map(PathBuf::from);
+            let log_arg = parse_flag(&args[3..], "--log").map(PathBuf::from);
+            let snap_arg = parse_flag(&args[3..], "--snapshots").map(PathBuf::from);
             let canvas = load_canvas(canvas_path)?;
-            with_backend(cgroup_arg, |controller| run_oneshot(canvas, controller))
+            with_backend(cgroup_arg, |controller| {
+                run_oneshot(canvas, controller, log_arg, snap_arg)
+            })
         }
         Some("daemon") => {
             let canvas_path = require_arg(
                 &args,
                 2,
-                "taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>]",
+                "taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]",
             )?;
             let sock_path = parse_flag(&args[3..], "--sock")
                 .map(PathBuf::from)
                 .unwrap_or_else(default_socket_path);
             let cgroup_arg = parse_flag(&args[3..], "--cgroup-root").map(PathBuf::from);
+            let log_arg = parse_flag(&args[3..], "--log").map(PathBuf::from);
+            let snap_arg = parse_flag(&args[3..], "--snapshots").map(PathBuf::from);
             let canvas = load_canvas(canvas_path)?;
             with_backend(cgroup_arg, |controller| {
-                run_daemon(canvas, controller, sock_path)
+                run_daemon(canvas, controller, sock_path, log_arg, snap_arg)
             })
         }
-        Some("status") => {
-            let sock = sock_from_args(&args[2..]);
-            let reply = send_command(&sock, "STATUS")?;
-            println!("{reply}");
-            Ok(())
-        }
-        Some("events") => {
-            let sock = sock_from_args(&args[2..]);
-            let reply = send_command(&sock, "EVENTS")?;
-            println!("{reply}");
-            Ok(())
-        }
+        Some("status") => run_simple_cmd(&args[2..], "STATUS"),
+        Some("events") => run_simple_cmd(&args[2..], "EVENTS"),
+        Some("shutdown") => run_simple_cmd(&args[2..], "SHUTDOWN"),
         Some("pin") => {
             let node = require_arg(&args, 2, "taut pin <node> [--sock <path>]")?;
-            let sock = sock_from_args(&args[3..]);
-            let reply = send_command(&sock, &format!("PIN {node}"))?;
-            println!("{reply}");
-            exit_if_err(&reply);
-            Ok(())
+            run_simple_cmd(&args[3..], &format!("PIN {node}"))
         }
         Some("unpin") => {
             let node = require_arg(&args, 2, "taut unpin <node> [--sock <path>]")?;
-            let sock = sock_from_args(&args[3..]);
-            let reply = send_command(&sock, &format!("UNPIN {node}"))?;
-            println!("{reply}");
-            exit_if_err(&reply);
-            Ok(())
+            run_simple_cmd(&args[3..], &format!("UNPIN {node}"))
         }
         Some("reload") => {
             let canvas_path = require_arg(&args, 2, "taut reload <canvas_file> [--sock <path>]")?;
             let abs = fs::canonicalize(canvas_path).unwrap_or_else(|_| PathBuf::from(canvas_path));
-            let sock = sock_from_args(&args[3..]);
-            let reply = send_command(&sock, &format!("RELOAD {}", abs.display()))?;
-            println!("{reply}");
-            exit_if_err(&reply);
-            Ok(())
+            run_simple_cmd(&args[3..], &format!("RELOAD {}", abs.display()))
+        }
+        Some("snapshot") => {
+            let node = require_arg(&args, 2, "taut snapshot <node> [label] [--sock <path>]")?;
+            let (label, flag_args) = match args.get(3).map(|s| s.as_str()) {
+                Some(tok) if !tok.starts_with("--") => (Some(tok), &args[4..]),
+                _ => (None, &args[3..]),
+            };
+            let cmd = match label {
+                Some(l) => format!("SNAPSHOT {node} {l}"),
+                None => format!("SNAPSHOT {node}"),
+            };
+            run_simple_cmd(flag_args, &cmd)
+        }
+        Some("snapshots") => {
+            let node = require_arg(&args, 2, "taut snapshots <node> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("SNAPSHOTS {node}"))
+        }
+        Some("restore") => {
+            let node = require_arg(&args, 2, "taut restore <node> <snap_id> [--sock <path>]")?;
+            let snap_id = require_arg(&args, 3, "taut restore <node> <snap_id> [--sock <path>]")?;
+            run_simple_cmd(&args[4..], &format!("RESTORE {node} {snap_id}"))
+        }
+        Some("tx-begin") => {
+            let node = require_arg(&args, 2, "taut tx-begin <node> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("TX_BEGIN {node}"))
+        }
+        Some("tx-commit") => {
+            let node = require_arg(&args, 2, "taut tx-commit <node> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("TX_COMMIT {node}"))
+        }
+        Some("tx-rollback") => {
+            let node = require_arg(&args, 2, "taut tx-rollback <node> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("TX_ROLLBACK {node}"))
         }
         Some("watch") => {
             let sock = sock_from_args(&args[2..]);
@@ -78,11 +101,13 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
-        Some("shutdown") => {
-            let sock = sock_from_args(&args[2..]);
-            let reply = send_command(&sock, "SHUTDOWN")?;
-            println!("{reply}");
-            exit_if_err(&reply);
+        Some("journal") => {
+            let path = require_arg(&args, 2, "taut journal <log_file>")?;
+            let cards = Journal::read_cards(&PathBuf::from(path))?;
+            println!("cards: {}\n", cards.len());
+            for card in cards {
+                println!("{card}\n");
+            }
             Ok(())
         }
         _ => {
@@ -92,30 +117,32 @@ fn main() -> io::Result<()> {
     }
 }
 
+fn run_simple_cmd(flag_args: &[String], cmd: &str) -> io::Result<()> {
+    let sock = sock_from_args(flag_args);
+    let reply = send_command(&sock, cmd)?;
+    println!("{reply}");
+    if reply.starts_with("ERR ") {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn print_usage() {
     eprintln!("Taut — Rootless Pull-Based Canvas Supervisor");
     eprintln!("Usage:");
-    eprintln!("  taut run <canvas_file> [--cgroup-root <dir>]");
-    eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>]");
-    eprintln!("  taut status [--sock <path>]");
-    eprintln!("  taut pin <node> [--sock <path>]");
-    eprintln!("  taut unpin <node> [--sock <path>]");
-    eprintln!("  taut reload <canvas_file> [--sock <path>]");
-    eprintln!("  taut events [--sock <path>]");
-    eprintln!("  taut watch [--sock <path>]");
-    eprintln!("  taut shutdown [--sock <path>]");
+    eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
+    eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
+    eprintln!("  taut status | events | watch | shutdown [--sock <path>]");
+    eprintln!("  taut pin <node> | unpin <node> | reload <canvas_file> [--sock <path>]");
+    eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
+    eprintln!("  taut tx-begin <node> | tx-commit <node> | tx-rollback <node> [--sock <path>]");
+    eprintln!("  taut journal <log_file>");
 }
 
 fn require_arg<'a>(args: &'a [String], idx: usize, usage: &str) -> io::Result<&'a str> {
     args.get(idx)
         .map(|s| s.as_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("usage: {usage}")))
-}
-
-fn exit_if_err(reply: &str) {
-    if reply.starts_with("ERR ") {
-        std::process::exit(1);
-    }
 }
 
 fn sock_from_args(args: &[String]) -> PathBuf {
@@ -219,8 +246,19 @@ impl ProcessController for BoxController {
     }
 }
 
-fn run_oneshot<C: ProcessController>(canvas: Canvas, controller: C) -> io::Result<()> {
+fn run_oneshot<C: ProcessController>(
+    canvas: Canvas,
+    controller: C,
+    log_path: Option<PathBuf>,
+    snap_root: Option<PathBuf>,
+) -> io::Result<()> {
     let mut sup = Supervisor::new(canvas, controller);
+    if let Some(p) = log_path {
+        sup.attach_journal(p)?;
+    }
+    if let Some(s) = snap_root {
+        sup.attach_snapshots(s)?;
+    }
     sup.reconcile_all()?;
     let mut printed = 0usize;
 
@@ -244,11 +282,21 @@ fn run_daemon<C: ProcessController>(
     canvas: Canvas,
     controller: C,
     sock_path: PathBuf,
+    log_path: Option<PathBuf>,
+    snap_root: Option<PathBuf>,
 ) -> io::Result<()> {
     linux::install_shutdown_handlers();
 
     let mut sup = Supervisor::new(canvas, controller);
     sup.bind_control(&sock_path)?;
+    if let Some(ref p) = log_path {
+        sup.attach_journal(p)?;
+        eprintln!("[taut] kaizen journal: {}", p.display());
+    }
+    if let Some(ref s) = snap_root {
+        sup.attach_snapshots(s)?;
+        eprintln!("[taut] snapshot store: {}", s.display());
+    }
     eprintln!("[taut] control socket: {}", sock_path.display());
     sup.reconcile_all()?;
     let mut printed = 0usize;

@@ -67,6 +67,41 @@ pub fn format_event_card(seq: usize, ev: &SupervisorEvent) -> String {
         SupervisorEvent::Exited { node, pid, status } => {
             format!("seq: {seq}\nevent: exited\nnode: {node}\npid: {pid}\nstatus: {status}")
         }
+        SupervisorEvent::SnapshotCreated {
+            node,
+            snap_id,
+            label,
+        } => {
+            format!("seq: {seq}\nevent: snapshot_created\nnode: {node}\nsnap_id: {snap_id}\nlabel: {label}")
+        }
+        SupervisorEvent::StateRestored { node, snap_id } => {
+            format!("seq: {seq}\nevent: state_restored\nnode: {node}\nsnap_id: {snap_id}")
+        }
+        SupervisorEvent::TxStarted {
+            node,
+            tx_id,
+            base_snap,
+        } => {
+            format!("seq: {seq}\nevent: tx_started\nnode: {node}\ntx_id: {tx_id}\nbase_snap: {base_snap}")
+        }
+        SupervisorEvent::TxCommitted {
+            node,
+            tx_id,
+            commit_snap,
+        } => {
+            format!(
+                "seq: {seq}\nevent: tx_committed\nnode: {node}\ntx_id: {tx_id}\ncommit_snap: {commit_snap}"
+            )
+        }
+        SupervisorEvent::TxRolledBack {
+            node,
+            tx_id,
+            restored_snap,
+        } => {
+            format!(
+                "seq: {seq}\nevent: tx_rolled_back\nnode: {node}\ntx_id: {tx_id}\nrestored_snap: {restored_snap}"
+            )
+        }
     }
 }
 

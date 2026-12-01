@@ -19,8 +19,10 @@ use crate::canvas::{Canvas, NodeSpec, SandboxMode};
 use crate::client::{TAUT_CTRL_FD_ENV, TAUT_STATE_DIR_ENV};
 use crate::control::{ControlServer, format_event_card};
 use crate::freezer::ProcessController;
+use crate::journal::Journal;
 use crate::landlock::{self, LandlockPolicy};
 use crate::linux::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd};
+use crate::snapshot::{SnapshotMeta, SnapshotStore};
 
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -54,6 +56,17 @@ pub enum SupervisorEvent {
     Stopping { node: String, pid: u32 },
     Killed { node: String, pid: u32 },
     Exited { node: String, pid: u32, status: i32 },
+    SnapshotCreated { node: String, snap_id: String, label: String },
+    StateRestored { node: String, snap_id: String },
+    TxStarted { node: String, tx_id: u64, base_snap: String },
+    TxCommitted { node: String, tx_id: u64, commit_snap: String },
+    TxRolledBack { node: String, tx_id: u64, restored_snap: String },
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTx {
+    id: u64,
+    base_snap: String,
 }
 
 struct Lease {
@@ -99,8 +112,12 @@ pub struct Supervisor<C: ProcessController> {
     index: BTreeMap<String, usize>,
     controller: C,
     next_lease_id: u64,
+    next_tx_id: u64,
     events: Vec<SupervisorEvent>,
     control: Option<ControlServer>,
+    journal: Option<Journal>,
+    snapshots: Option<SnapshotStore>,
+    active_tx: BTreeMap<String, ActiveTx>,
 }
 
 impl<C: ProcessController> Supervisor<C> {
@@ -124,8 +141,12 @@ impl<C: ProcessController> Supervisor<C> {
             index,
             controller,
             next_lease_id: 1,
+            next_tx_id: 1,
             events: Vec::new(),
             control: None,
+            journal: None,
+            snapshots: None,
+            active_tx: BTreeMap::new(),
         }
     }
 
@@ -133,6 +154,223 @@ impl<C: ProcessController> Supervisor<C> {
     pub fn bind_control(&mut self, sock_path: impl Into<PathBuf>) -> io::Result<()> {
         let server = ControlServer::bind(sock_path)?;
         self.control = Some(server);
+        Ok(())
+    }
+
+    /// Attach a persistent append-only Kaizen event journal file.
+    pub fn attach_journal(&mut self, path: impl Into<PathBuf>) -> io::Result<()> {
+        let mut journal = Journal::open(path)?;
+        let _ = journal.flush_events(&self.events);
+        self.journal = Some(journal);
+        Ok(())
+    }
+
+    /// Attach a rootless state snapshot store directory.
+    pub fn attach_snapshots(&mut self, root: impl Into<PathBuf>) -> io::Result<()> {
+        self.snapshots = Some(SnapshotStore::new(root)?);
+        Ok(())
+    }
+
+    /// Create a freeze-consistent snapshot of a Local-Stateful node's explicit `state_dir`.
+    pub fn create_snapshot(&mut self, node: &str, label: &str) -> io::Result<SnapshotMeta> {
+        let idx = self.lookup(node)?;
+        let state_dir = self.nodes[idx].spec.state_dir.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("node '{node}' has no declared state_dir"),
+            )
+        })?;
+        fs::create_dir_all(&state_dir)?;
+
+        if self.snapshots.is_none() {
+            return Err(io::Error::other(
+                "snapshot store not configured (pass --snapshots <dir>)",
+            ));
+        }
+
+        // Quiesce running process briefly via cgroup.freeze / SIGSTOP for a consistent snapshot.
+        let paused_pid = match self.nodes[idx].state {
+            NodeState::Running { pid } => {
+                self.controller.freeze(node, pid)?;
+                Some(pid)
+            }
+            _ => None,
+        };
+
+        let result = self
+            .snapshots
+            .as_mut()
+            .unwrap()
+            .create(node, &state_dir, label);
+
+        if let Some(pid) = paused_pid {
+            let _ = self.controller.thaw(node, pid);
+        }
+
+        let meta = result?;
+        self.events.push(SupervisorEvent::SnapshotCreated {
+            node: node.to_string(),
+            snap_id: meta.id.clone(),
+            label: meta.label.clone(),
+        });
+        self.broadcast_control_events();
+        Ok(meta)
+    }
+
+    /// List committed snapshots for `node`.
+    pub fn list_snapshots(&self, node: &str) -> io::Result<Vec<SnapshotMeta>> {
+        let _ = self.lookup(node)?;
+        let store = self.snapshots.as_ref().ok_or_else(|| {
+            io::Error::other("snapshot store not configured (pass --snapshots <dir>)")
+        })?;
+        store.list(node)
+    }
+
+    /// Safely restore `node`'s `state_dir` from `snap_id`.
+    /// Stops any live instance first so stale in-memory state cannot overwrite restored disk state.
+    pub fn restore_snapshot(&mut self, node: &str, snap_id: &str) -> io::Result<()> {
+        let idx = self.lookup(node)?;
+        let state_dir = self.nodes[idx].spec.state_dir.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("node '{node}' has no declared state_dir"),
+            )
+        })?;
+        if self.snapshots.is_none() {
+            return Err(io::Error::other(
+                "snapshot store not configured (pass --snapshots <dir>)",
+            ));
+        }
+
+        let was_pinned = self.nodes[idx].pinned;
+        self.stop_and_reap_single(idx)?;
+
+        self.snapshots
+            .as_ref()
+            .unwrap()
+            .restore(node, &state_dir, snap_id)?;
+
+        self.events.push(SupervisorEvent::StateRestored {
+            node: node.to_string(),
+            snap_id: snap_id.to_string(),
+        });
+
+        self.nodes[idx].pinned = was_pinned;
+        self.reconcile_node(idx)?;
+        self.broadcast_control_events();
+        Ok(())
+    }
+
+    /// Begin a Poka-Yoke transaction on `node` (WIP=1 active tx per node) by snapshotting baseline state.
+    pub fn tx_begin(&mut self, node: &str) -> io::Result<(u64, String)> {
+        let _ = self.lookup(node)?;
+        if let Some(existing) = self.active_tx.get(node) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "node '{node}' already has active tx {} (base={})",
+                    existing.id, existing.base_snap
+                ),
+            ));
+        }
+        let tx_id = self.next_tx_id;
+        self.next_tx_id += 1;
+        let meta = self.create_snapshot(node, &format!("tx{tx_id}-base"))?;
+        self.active_tx.insert(
+            node.to_string(),
+            ActiveTx {
+                id: tx_id,
+                base_snap: meta.id.clone(),
+            },
+        );
+        self.events.push(SupervisorEvent::TxStarted {
+            node: node.to_string(),
+            tx_id,
+            base_snap: meta.id.clone(),
+        });
+        self.broadcast_control_events();
+        Ok((tx_id, meta.id))
+    }
+
+    /// Commit the active transaction on `node`, recording a post-commit Kaizen snapshot.
+    pub fn tx_commit(&mut self, node: &str) -> io::Result<(u64, String)> {
+        let _ = self.lookup(node)?;
+        let tx = self.active_tx.remove(node).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("node '{node}' has no active transaction"),
+            )
+        })?;
+        let meta = match self.create_snapshot(node, &format!("tx{}-commit", tx.id)) {
+            Ok(m) => m,
+            Err(e) => {
+                self.active_tx.insert(node.to_string(), tx);
+                return Err(e);
+            }
+        };
+        self.events.push(SupervisorEvent::TxCommitted {
+            node: node.to_string(),
+            tx_id: tx.id,
+            commit_snap: meta.id.clone(),
+        });
+        self.broadcast_control_events();
+        Ok((tx.id, meta.id))
+    }
+
+    /// Roll back the active transaction on `node`, discarding mutations and restoring its baseline snapshot.
+    pub fn tx_rollback(&mut self, node: &str) -> io::Result<(u64, String)> {
+        let _ = self.lookup(node)?;
+        let tx = self.active_tx.remove(node).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("node '{node}' has no active transaction"),
+            )
+        })?;
+        if let Err(e) = self.restore_snapshot(node, &tx.base_snap) {
+            self.active_tx.insert(node.to_string(), tx);
+            return Err(e);
+        }
+        self.events.push(SupervisorEvent::TxRolledBack {
+            node: node.to_string(),
+            tx_id: tx.id,
+            restored_snap: tx.base_snap.clone(),
+        });
+        self.broadcast_control_events();
+        Ok((tx.id, tx.base_snap))
+    }
+
+    fn stop_and_reap_single(&mut self, idx: usize) -> io::Result<()> {
+        match self.nodes[idx].state {
+            NodeState::Stopped => return Ok(()),
+            NodeState::Running { pid } => {
+                self.start_stopping(idx, pid)?;
+            }
+            NodeState::Frozen { pid, .. } => {
+                let name = self.nodes[idx].spec.name.clone();
+                let _ = self.controller.thaw(&name, pid);
+                self.start_stopping(idx, pid)?;
+            }
+            NodeState::Stopping { .. } => {}
+        }
+
+        let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT + Duration::from_millis(200);
+        while !matches!(self.nodes[idx].state, NodeState::Stopped) && Instant::now() < deadline {
+            if self.reap_node(idx)? {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        if let Some(pid) = self.nodes[idx].state.pid() {
+            let name = self.nodes[idx].spec.name.clone();
+            let _ = self.controller.kill(&name, pid);
+            for _ in 0..50 {
+                if self.reap_node(idx)? {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         Ok(())
     }
 
@@ -256,6 +494,9 @@ impl<C: ProcessController> Supervisor<C> {
             lines.push(format!("leases: {}", node.inbound_leases.len()));
             if let Some(ref sd) = node.spec.state_dir {
                 lines.push(format!("state_dir: {}", sd.display()));
+            }
+            if let Some(tx) = self.active_tx.get(&node.spec.name) {
+                lines.push(format!("tx: {} (base={})", tx.id, tx.base_snap));
             }
             cards.push(lines.join("\n"));
         }
@@ -439,6 +680,9 @@ impl<C: ProcessController> Supervisor<C> {
     }
 
     fn broadcast_control_events(&mut self) {
+        if let Some(ref mut journal) = self.journal {
+            let _ = journal.flush_events(&self.events);
+        }
         if let Some(ref mut ctl) = self.control {
             ctl.broadcast_new_events(&self.events);
         }
@@ -498,6 +742,68 @@ impl<C: ProcessController> Supervisor<C> {
                 ),
                 Err(e) => format!("ERR {e}"),
             }
+        } else if let Some(rest) = cmd.strip_prefix("SNAPSHOT ") {
+            let mut parts = rest.split_whitespace();
+            match parts.next() {
+                Some(node) => {
+                    let label = parts.next().unwrap_or("manual");
+                    match self.create_snapshot(node, label) {
+                        Ok(meta) => format!(
+                            "OK snapshot\nsnap_id: {}\nnode: {}\nfiles: {}\nbytes: {}",
+                            meta.id, meta.node, meta.files, meta.bytes
+                        ),
+                        Err(e) => format!("ERR {e}"),
+                    }
+                }
+                None => "ERR usage: SNAPSHOT <node> [label]".to_string(),
+            }
+        } else if let Some(node) = cmd.strip_prefix("SNAPSHOTS ") {
+            let node = node.trim();
+            match self.list_snapshots(node) {
+                Ok(list) if list.is_empty() => format!("snapshots: 0\nnode: {node}"),
+                Ok(list) => list
+                    .into_iter()
+                    .map(|m| {
+                        format!(
+                            "snap_id: {}\nnode: {}\nlabel: {}\nfiles: {}\nbytes: {}",
+                            m.id, m.node, m.label, m.files, m.bytes
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                Err(e) => format!("ERR {e}"),
+            }
+        } else if let Some(rest) = cmd.strip_prefix("RESTORE ") {
+            let mut parts = rest.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some(node), Some(snap_id)) => match self.restore_snapshot(node, snap_id) {
+                    Ok(()) => format!("OK restored {node} {snap_id}"),
+                    Err(e) => format!("ERR {e}"),
+                },
+                _ => "ERR usage: RESTORE <node> <snap_id>".to_string(),
+            }
+        } else if let Some(node) = cmd.strip_prefix("TX_BEGIN ") {
+            let node = node.trim();
+            match self.tx_begin(node) {
+                Ok((tx_id, base)) => format!("OK tx_begin\nnode: {node}\ntx_id: {tx_id}\nbase_snap: {base}"),
+                Err(e) => format!("ERR {e}"),
+            }
+        } else if let Some(node) = cmd.strip_prefix("TX_COMMIT ") {
+            let node = node.trim();
+            match self.tx_commit(node) {
+                Ok((tx_id, snap)) => {
+                    format!("OK tx_commit\nnode: {node}\ntx_id: {tx_id}\ncommit_snap: {snap}")
+                }
+                Err(e) => format!("ERR {e}"),
+            }
+        } else if let Some(node) = cmd.strip_prefix("TX_ROLLBACK ") {
+            let node = node.trim();
+            match self.tx_rollback(node) {
+                Ok((tx_id, snap)) => {
+                    format!("OK tx_rollback\nnode: {node}\ntx_id: {tx_id}\nrestored_snap: {snap}")
+                }
+                Err(e) => format!("ERR {e}"),
+            }
         } else {
             format!("ERR unknown command '{cmd}'")
         };
@@ -537,6 +843,7 @@ impl<C: ProcessController> Supervisor<C> {
                 let _ = self.reap_node(idx);
             }
         }
+        self.broadcast_control_events();
         Ok(())
     }
 
