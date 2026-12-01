@@ -18,8 +18,8 @@ Taut starts as a lightweight user-space supervisor daemon on standard Linux rath
 
 ## Status
 
-**Phase 1 & Phase 2 Complete — 32/32 Tests, Zero External Crates.**
-Rootless Rust Canvas Supervisor with `cgroup v2` freeze/thaw & resource budgets (`memory_max`, `pids_max`, `cpu_max`, OOM→Andon), Landlock ABI 8 state & TCP confinement, live `SOCK_SEQPACKET` control plane (`taut call`, `react`, `watch`, `reload`, `graph`), freeze-consistent single- & multi-node subgraph transactions + Kaizen journal, multi-hop DAG cycle guard, Lingua Franca superdense `(t, m)` Reactor ports & level-synchronized diamond coordination, Andon Cord, Kanban root WIP limits, reusable `taut_shim` adapter for unmodified Linux binaries, and `taut_mcp` stdio MCP bridge for AI agents (`agy`, etc.). See [`KANBAN.md`](KANBAN.md) and [`docs/decisions/`](docs/decisions/README.md).
+**Phases 1–3 Complete, Phase 4 In Progress — 48+ Tests, Zero External Crates.**
+Rootless Rust Canvas Supervisor with `cgroup v2` freeze/thaw & resource budgets (`memory_max`, `pids_max`, `cpu_max`, OOM→Andon), Landlock ABI 8 + static `seccomp-bpf` baseline + default-deny `pulls` + SHA-256 binary pinning, per-node `stderr` ring-buffer & zero-silent-errors fault surfacing, live `SOCK_SEQPACKET` control plane (`status`, `graph`, `inspect`, `faults`, `logs`, `call`, `react`, `watch`, `reload`, `session`, `checkpoint`), freeze-consistent single- & multi-node subgraph transactions, `QUIESCE` session resume, zero-residue `taut verify`, automated Kaizen `taut replay`, rootless `systemd --user` integration (`taut service`), reusable `taut_shim` adapter, and 24-tool `taut_mcp` stdio MCP bridge. See [`KANBAN.md`](KANBAN.md), [`docs/daily-driver.md`](docs/daily-driver.md), and [`docs/decisions/`](docs/decisions/README.md).
 
 ### Quick Demos
 
@@ -47,6 +47,7 @@ Every file in this repository exists for a single purpose (no slack, no duplicat
 - [`AGENTS.md`](AGENTS.md) — Operating standard and session-handoff protocol for contributors/agents.
 - [`KANBAN.md`](KANBAN.md) — Active pull board (WIP limit = 1) and Andon blockers.
 - [`KAIZEN.md`](KAIZEN.md) — Cross-session learning log (verified facts, dead ends, standard updates).
-- [`docs/principles.md`](docs/principles.md) — Founding product principles, honest current status, and Phase 3+ quality goals.
+- [`docs/principles.md`](docs/principles.md) — Founding product principles, honest current status, and quality goals.
+- [`docs/daily-driver.md`](docs/daily-driver.md) — Setup guide for running Taut daily via `systemd --user` (`Delegate=yes`) and `taut_mcp`.
 - [`docs/decisions/`](docs/decisions/README.md) — Architecture Decision Records (ADRs), created only when a real decision is settled.
 - [`docs/origin.md`](docs/origin.md) — Preserved founding note (Finnish).

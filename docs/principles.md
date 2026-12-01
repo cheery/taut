@@ -82,10 +82,9 @@ Every principle below is tracked honestly against **what is verified today** and
 *A human must be able to understand, inspect, and learn the whole system without becoming hostage to a black box.*
 
 - **Verified today**:
-  - Modular, zero-dependency Rust core split into crisp single-purpose modules (`supervisor/{mod,tx,reactor,control_plane}`, `canvas`, `landlock`, `seccomp`, `sha256`, `session`, `verify`, `replay`); human-readable plain-text Canvas files, `Card` messages, and Kaizen journals; explicit cause-and-effect in `STATUS`, `GRAPH`, `INSPECT`, and `WATCH`.
+  - Modular, zero-dependency Rust core split into crisp single-purpose modules (`supervisor/{mod,tx,reactor,control_plane}`, `canvas`, `landlock`, `seccomp`, `sha256`, `session`, `verify`, `replay`, `systemd`); human-readable plain-text Canvas files, `Card` messages, and Kaizen journals; explicit cause-and-effect in `STATUS`, `GRAPH`, `INSPECT`, and `WATCH`; 1-page daily-driver guide ([`docs/daily-driver.md`](daily-driver.md)) and verified [`examples/dev-workspace.canvas`](../examples/dev-workspace.canvas).
 - **Open goals**:
   - Protect the **core simplicity budget** as features grow, pushing complexity out into optional components (`taut_shim`, `taut_mcp`, `taut top`).
-  - Add concise interactive learning aids / daily-driver Canvas guide (`P4.2`).
 
 ## 10. Zero Lock-in & Graceful Exit
 *Users must never be trapped inside proprietary formats or opaque storage.*

@@ -1,0 +1,58 @@
+# Taut P4.2 Daily-Driver Developer Workspace Canvas
+#
+# 1. Dry-run verify with zero host residue:
+#      ./target/debug/taut verify examples/dev-workspace.canvas
+#
+# 2. Install as a rootless systemd --user service (automatic delegated cgroup v2 + session resume):
+#      ./target/debug/taut service install examples/dev-workspace.canvas --enable
+#
+# 3. Inspect, call, or wire into an AI agent via MCP:
+#      ./target/debug/taut status
+#      ./target/debug/taut inspect shell-sandbox
+#      ./target/debug/taut call py-tools "print(sum(range(10)))"
+#      ./target/debug/taut mcp-config
+
+canvas: dev-workspace
+max_pinned: 2
+
+node: shell-sandbox
+cmd: ./target/debug/taut_shim exec -- /bin/sh -c
+state_dir: /tmp/taut-dev-shell
+pulls: none
+sandbox: landlock
+seccomp: baseline
+allow_tcp: false
+memory_max: 256M
+pids_max: 32
+cpu_max: 100%
+cooldown_ms: 5000
+verify_card: echo shell-sandbox-ok
+verify_expect: shell-sandbox-ok
+
+node: notes-store
+cmd: ./target/debug/taut_shim exec -- /bin/sh -c
+state_dir: /tmp/taut-dev-notes
+pulls: none
+sandbox: landlock
+seccomp: baseline
+allow_tcp: false
+memory_max: 64M
+pids_max: 16
+cpu_max: 50%
+cooldown_ms: 3000
+verify_card: echo note-v1 > scratch.txt && cat scratch.txt
+verify_expect: note-v1
+
+node: py-tools
+cmd: ./target/debug/taut_shim exec -- /usr/bin/python3 -c
+state_dir: /tmp/taut-dev-py
+pulls: none
+sandbox: landlock
+seccomp: baseline
+allow_tcp: false
+memory_max: 256M
+pids_max: 16
+cpu_max: 100%
+cooldown_ms: 3000
+verify_card: print(2 + 2)
+verify_expect: 4

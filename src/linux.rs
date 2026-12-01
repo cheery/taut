@@ -551,9 +551,16 @@ mod tests {
         // Lease is still open while receiver holds the received fd.
         assert!(!is_peer_closed(&lease_r).unwrap());
 
-        // Dropping receiver's fd triggers immediate kernel POLLHUP on lease_r!
+        // Dropping receiver's fd triggers kernel POLLHUP on lease_r (use bounded poll rather than
+        // timeout=0 in case a parallel unit-test thread is mid-fork before O_CLOEXEC on execve).
         drop(fds);
-        assert!(is_peer_closed(&lease_r).unwrap());
+        let mut pfd = [PollFd {
+            fd: lease_r.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        }];
+        poll_fds(&mut pfd, 250).expect("poll lease_r");
+        assert!((pfd[0].revents & (POLLHUP | POLLERR)) != 0);
     }
 
     #[test]

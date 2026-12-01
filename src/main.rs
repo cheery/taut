@@ -11,6 +11,10 @@ use taut::linux;
 use taut::replay::{ReplayAction, ReplayOptions, parse_react_spec, replay_from_journal};
 use taut::sha256;
 use taut::supervisor::Supervisor;
+use taut::systemd::{
+    SystemdUnitConfig, default_state_root, default_user_unit_dir, render_mcp_config_json,
+    uninstall_unit,
+};
 use taut::verify::{VerifyOptions, verify_canvas};
 
 fn main() -> io::Result<()> {
@@ -304,6 +308,19 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
+        Some("service") => run_service_cmd(&args[2..]),
+        Some("mcp-config") => {
+            let sock = sock_from_args(&args[2..]);
+            let mcp_bin = match parse_flag(&args[2..], "--bin") {
+                Some(p) => PathBuf::from(p),
+                None => {
+                    let exe = std::env::current_exe()?;
+                    exe.with_file_name("taut_mcp")
+                }
+            };
+            println!("{}", render_mcp_config_json(&mcp_bin, &sock));
+            Ok(())
+        }
         _ => {
             print_usage();
             std::process::exit(2);
@@ -331,8 +348,124 @@ fn print_usage() {
     eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
-    eprintln!("  taut journal <log_file> | hash <binary>");
+    eprintln!("  taut journal <log_file> | hash <binary> | mcp-config [--sock <path>]");
+    eprintln!("  taut service render|install <canvas_file> [--name <unit>] [--unit-dir <dir>] [--state-dir <dir>] [--sock <path>] [--enable]");
+    eprintln!("  taut service uninstall [--name <unit>] [--unit-dir <dir>]");
     eprintln!("  taut replay <journal_file> --canvas <file> --from <seq> [--snapshots <dir>] [--call <node> <card> | --react <spec>] [--apply]");
+}
+
+fn run_service_cmd(args: &[String]) -> io::Result<()> {
+    let usage = "taut service <render|install|uninstall> ...";
+    match args.first().map(String::as_str) {
+        Some("render") => {
+            let canvas_arg = args.get(1).map(String::as_str).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: taut service render <canvas_file> [--name <unit>] [--state-dir <dir>] [--sock <path>] [--max-pinned <n>]",
+                )
+            })?;
+            let cfg = build_unit_config(canvas_arg, &args[2..])?;
+            print!("{}", cfg.render_unit()?);
+            Ok(())
+        }
+        Some("install") => {
+            let canvas_arg = args.get(1).map(String::as_str).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: taut service install <canvas_file> [--name <unit>] [--unit-dir <dir>] [--state-dir <dir>] [--sock <path>] [--max-pinned <n>] [--enable]",
+                )
+            })?;
+            let flags = &args[2..];
+            let cfg = build_unit_config(canvas_arg, flags)?;
+            let unit_dir = match parse_flag(flags, "--unit-dir") {
+                Some(d) => PathBuf::from(d),
+                None => default_user_unit_dir()?,
+            };
+            let unit_path = cfg.install_unit(&unit_dir)?;
+            println!("installed: {}", unit_path.display());
+            println!("state_dir: {}", cfg.state_root.display());
+            println!("service: {}.service", cfg.service_name);
+
+            if flags.iter().any(|a| a == "--enable") {
+                let status1 = std::process::Command::new("systemctl")
+                    .args(["--user", "daemon-reload"])
+                    .status()?;
+                if !status1.success() {
+                    return Err(io::Error::other(format!(
+                        "systemctl --user daemon-reload failed ({status1})"
+                    )));
+                }
+                let unit_name = format!("{}.service", cfg.service_name);
+                let status2 = std::process::Command::new("systemctl")
+                    .args(["--user", "enable", "--now", &unit_name])
+                    .status()?;
+                if !status2.success() {
+                    return Err(io::Error::other(format!(
+                        "systemctl --user enable --now {unit_name} failed ({status2})"
+                    )));
+                }
+                println!("enabled: true");
+            } else {
+                println!(
+                    "next: systemctl --user daemon-reload && systemctl --user enable --now {}.service",
+                    cfg.service_name
+                );
+            }
+            Ok(())
+        }
+        Some("uninstall") => {
+            let flags = &args[1..];
+            let name = parse_flag(flags, "--name").unwrap_or("taut");
+            let unit_dir = match parse_flag(flags, "--unit-dir") {
+                Some(d) => PathBuf::from(d),
+                None => default_user_unit_dir()?,
+            };
+            let removed = uninstall_unit(&unit_dir, name)?;
+            println!("service: {name}.service");
+            println!("removed: {removed}");
+            Ok(())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("usage: {usage}"),
+        )),
+    }
+}
+
+fn build_unit_config(canvas_arg: &str, flags: &[String]) -> io::Result<SystemdUnitConfig> {
+    // Validate the Canvas before generating or installing a systemd unit.
+    let _ = load_canvas(canvas_arg)?;
+    let service_name = parse_flag(flags, "--name").unwrap_or("taut").to_string();
+    let taut_bin = std::env::current_exe()?;
+    let canvas_path = fs::canonicalize(canvas_arg)?;
+    let working_dir = canvas_path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let sock_path = parse_flag(flags, "--sock").map(PathBuf::from);
+    let state_root = match parse_flag(flags, "--state-dir") {
+        Some(d) => PathBuf::from(d),
+        None => default_state_root(&service_name)?,
+    };
+    let max_pinned = parse_flag(flags, "--max-pinned")
+        .map(|v| {
+            v.parse::<usize>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid --max-pinned '{v}'"),
+                )
+            })
+        })
+        .transpose()?;
+    Ok(SystemdUnitConfig {
+        service_name,
+        taut_bin,
+        canvas_path,
+        sock_path,
+        state_root,
+        working_dir,
+        max_pinned,
+    })
 }
 
 fn require_arg<'a>(args: &'a [String], idx: usize, usage: &str) -> io::Result<&'a str> {
