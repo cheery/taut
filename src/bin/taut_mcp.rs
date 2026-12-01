@@ -16,6 +16,7 @@ use taut::canvas::Canvas;
 use taut::control::{default_socket_path, pull_external, send_command};
 use taut::freezer::SignalGroupController;
 use taut::json::{self, JsonValue, escape_json_str};
+use taut::replay::{ReplayAction, ReplayOptions, parse_react_spec, replay_from_journal};
 use taut::verify::{VerifyOptions, verify_canvas};
 
 fn main() -> io::Result<()> {
@@ -141,6 +142,7 @@ fn dispatch_tool(sock: &Path, name: &str, args: Option<&JsonValue>) -> (String, 
                 .map(str::to_string);
             run_verify_tool(canvas_path, node_filter)
         }
+        "taut_replay" => run_replay_tool(args),
         "taut_logs" => match req_str(args, "node") {
             Ok(node) => run_ctl(sock, &format!("LOGS {node}")),
             Err(e) => (e, true),
@@ -322,6 +324,79 @@ fn run_verify_tool(canvas_path: &str, node_filter: Option<String>) -> (String, b
     }
 }
 
+fn run_replay_tool(args: Option<&JsonValue>) -> (String, bool) {
+    let journal_path = match req_str(args, "journal_path") {
+        Ok(p) => PathBuf::from(p),
+        Err(e) => return (e, true),
+    };
+    let canvas_path = match req_str(args, "canvas_path") {
+        Ok(p) => p,
+        Err(e) => return (e, true),
+    };
+    let from_seq: usize = match args.and_then(|a| a.get("from_seq")) {
+        Some(JsonValue::Number(s)) => match s.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => return (format!("invalid integer from_seq '{s}'"), true),
+        },
+        _ => return ("missing required integer argument 'from_seq'".to_string(), true),
+    };
+    let snapshots_dir = args
+        .and_then(|a| a.get("snapshots_dir"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let call_node = args
+        .and_then(|a| a.get("call_node"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty());
+    let call_card = args
+        .and_then(|a| a.get("call_card"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty());
+    let react_spec = args
+        .and_then(|a| a.get("react_spec"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty());
+
+    let action = if let (Some(node), Some(card)) = (call_node, call_card) {
+        ReplayAction::Call {
+            node: node.to_string(),
+            card: card.to_string(),
+        }
+    } else if let Some(spec) = react_spec {
+        match parse_react_spec(spec) {
+            Ok((start_tag, max_time, seeds)) => ReplayAction::React {
+                start_tag,
+                max_time,
+                seeds,
+            },
+            Err(e) => return (format!("ERR {e}"), true),
+        }
+    } else {
+        ReplayAction::Auto
+    };
+
+    let src = match std::fs::read_to_string(canvas_path) {
+        Ok(s) => s,
+        Err(e) => return (format!("ERR failed to read '{canvas_path}': {e}"), true),
+    };
+    let canvas = match Canvas::parse(&src) {
+        Ok(c) => c,
+        Err(e) => return (format!("ERR {e}"), true),
+    };
+    let opts = ReplayOptions {
+        from_seq,
+        snapshots_dir,
+        action,
+        apply: false, // MCP replay is always safe isolated dry-run!
+        ..ReplayOptions::default()
+    };
+    match replay_from_journal(&journal_path, &canvas, SignalGroupController, &opts) {
+        Ok(report) => (report.format_cards(), !report.passed),
+        Err(e) => (format!("ERR replay failed: {e}"), true),
+    }
+}
+
 fn is_failure_card(reply: &str) -> bool {
     reply.starts_with("ERR ")
         || reply.starts_with("DENIED ")
@@ -338,6 +413,7 @@ fn tools_manifest_json() -> &'static str {
 {"name":"taut_session","description":"Inspect the live Canvas session state (session file path, active pinned roots, wip_limit, and latest snapshot refs).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_checkpoint","description":"Atomically persist the live Canvas session state (pinned roots, wip_limit, snapshot refs) to the configured --session checkpoint file.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_verify","description":"Run an isolated, zero-residue dry-run install and contract smoke verification of a declarative Canvas file (or single node) inside a temporary state_dir and Landlock sandbox.","inputSchema":{"type":"object","properties":{"canvas_path":{"type":"string","description":"Path to the .canvas file to verify"},"node":{"type":"string","description":"Optional single node name to verify"}},"required":["canvas_path"],"additionalProperties":false}},
+{"name":"taut_replay","description":"Automated Kaizen replay: rewind to the exact logged snapshot at from_seq in a Kaizen journal inside a safe isolated dry-run sandbox and deterministically re-run a failed step (call_node + call_card) or Reactor wave (auto-extracted or react_spec).","inputSchema":{"type":"object","properties":{"journal_path":{"type":"string","description":"Path to Kaizen journal log file"},"canvas_path":{"type":"string","description":"Path to declarative Canvas file"},"from_seq":{"type":"integer","description":"Journal event seq number to rewind to"},"snapshots_dir":{"type":"string","description":"Path to snapshot store directory (required when rewinding stateful nodes)"},"call_node":{"type":"string","description":"Optional node name to call on rewound state"},"call_card":{"type":"string","description":"Optional request card to send to call_node"},"react_spec":{"type":"string","description":"Optional modified Reactor wave spec, e.g. '0,0 until=10 source.x=20'"}},"required":["journal_path","canvas_path","from_seq"],"additionalProperties":false}},
 {"name":"taut_logs","description":"Read the captured per-node stderr ring-buffer from the Taut supervisor.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Canvas node name"}},"required":["node"],"additionalProperties":false}},
 {"name":"taut_call","description":"Pull a capability handle to a Canvas node on demand, send one text card directly over SOCK_SEQPACKET, return its response card, and release the lease.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Target Canvas node name"},"card":{"type":"string","description":"Request card text (e.g. shell command for a taut_shim exec node)"}},"required":["node","card"],"additionalProperties":false}},
 {"name":"taut_react","description":"Execute a deterministic Lingua Franca Reactor wave across wired Canvas nodes at logical tag (t,m).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"Arguments for REACT, e.g. '0,0 until=10 source.x=10'"}},"required":["spec"],"additionalProperties":false}},

@@ -8,6 +8,7 @@ use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_c
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
 use taut::journal::Journal;
 use taut::linux;
+use taut::replay::{ReplayAction, ReplayOptions, parse_react_spec, replay_from_journal};
 use taut::sha256;
 use taut::supervisor::Supervisor;
 use taut::verify::{VerifyOptions, verify_canvas};
@@ -231,6 +232,74 @@ fn main() -> io::Result<()> {
             println!("sha256: {digest}");
             Ok(())
         }
+        Some("replay") => {
+            let usage = "taut replay <journal_file> --canvas <canvas_file> --from <seq> [--snapshots <dir>] [--call <node> <card>] [--react <spec>] [--apply] [--timeout-ms <ms>] [--cgroup-root <dir>]";
+            let journal_path = PathBuf::from(require_arg(&args, 2, usage)?);
+            let rest = &args[3..];
+            let canvas_path = parse_flag(rest, "--canvas")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("missing --canvas\nusage: {usage}")))?;
+            let from_seq: usize = parse_flag(rest, "--from")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("missing --from <seq>\nusage: {usage}")))?
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid integer for --from"))?;
+            let snapshots_dir = parse_flag(rest, "--snapshots").map(PathBuf::from);
+            let cgroup_arg = parse_flag(rest, "--cgroup-root").map(PathBuf::from);
+            let apply = rest.iter().any(|a| a == "--apply");
+            let timeout = match parse_flag(rest, "--timeout-ms") {
+                Some(v) => {
+                    let ms = v.parse::<u64>().map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --timeout-ms '{v}'"))
+                    })?;
+                    Duration::from_millis(ms)
+                }
+                None => ReplayOptions::default().timeout,
+            };
+
+            let call_pair = parse_flag_pair(rest, "--call")?;
+            let react_spec = parse_flag(rest, "--react");
+            if call_pair.is_some() && react_spec.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--call and --react are mutually exclusive",
+                ));
+            }
+            let action = if let Some((node, card)) = call_pair {
+                ReplayAction::Call {
+                    node: node.to_string(),
+                    card: card.to_string(),
+                }
+            } else if let Some(spec) = react_spec {
+                let (start_tag, max_time, seeds) = parse_react_spec(spec)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                ReplayAction::React {
+                    start_tag,
+                    max_time,
+                    seeds,
+                }
+            } else {
+                ReplayAction::Auto
+            };
+
+            let canvas = load_canvas(canvas_path)?;
+            let opts = ReplayOptions {
+                from_seq,
+                snapshots_dir,
+                action,
+                apply,
+                timeout,
+            };
+            let mut ok = false;
+            with_backend(cgroup_arg, |controller| {
+                let report = replay_from_journal(&journal_path, &canvas, controller, &opts)?;
+                println!("{}", report.format_cards());
+                ok = report.passed;
+                Ok(())
+            })?;
+            if !ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         _ => {
             print_usage();
             std::process::exit(2);
@@ -259,6 +328,7 @@ fn print_usage() {
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
     eprintln!("  taut journal <log_file> | hash <binary>");
+    eprintln!("  taut replay <journal_file> --canvas <file> --from <seq> [--snapshots <dir>] [--call <node> <card> | --react <spec>] [--apply]");
 }
 
 fn require_arg<'a>(args: &'a [String], idx: usize, usage: &str) -> io::Result<&'a str> {
@@ -281,6 +351,29 @@ fn parse_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn parse_flag_pair<'a>(args: &'a [String], flag: &str) -> io::Result<Option<(&'a str, &'a str)>> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            let Some(a) = args.get(i + 1) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{flag} requires two arguments"),
+                ));
+            };
+            let Some(b) = args.get(i + 2) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{flag} requires two arguments"),
+                ));
+            };
+            return Ok(Some((a.as_str(), b.as_str())));
+        }
+        i += 1;
+    }
+    Ok(None)
 }
 
 fn load_canvas(path: &str) -> io::Result<Canvas> {

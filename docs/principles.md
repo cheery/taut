@@ -63,9 +63,9 @@ Every principle below is tracked honestly against **what is verified today** and
 *Structured, transactional, bounded, and auditable for human + AI workflows.*
 
 - **Verified today**:
-  - Canonical plain-text `Card` format, Pull-only lifecycle, `taut_mcp` (17 MCP tools including atomic `taut_step` auto-commit/auto-rollback), human-only Andon clear, Kanban `max_pinned` WIP limits, timestamped Kaizen journal, and Lingua Franca deterministic Reactors.
+  - Canonical plain-text `Card` format, Pull-only lifecycle, `taut_mcp` (23 MCP tools including atomic `taut_step` auto-commit/auto-rollback, `taut_faults`, `taut_logs`, `taut_session`, `taut_checkpoint`, standalone `taut_verify`, and safe dry-run `taut_replay`), human-only Andon clear, Kanban `max_pinned` WIP limits, timestamped Kaizen journal, Lingua Franca deterministic Reactors, and **Automated Kaizen Replay (`taut replay <journal> --canvas <file> --from <seq>`)** restoring pre-failure snapshots and re-running steps or Reactor waves with trace comparison.
 - **Open goals**:
-  - **Automated Kaizen Replay (`taut replay <journal> --from <seq>`)**: Restore the exact pre-failure snapshot from the journal and deterministically re-run a failed step or Reactor wave with modified inputs/tools.
+  - Expand guided agent/human workflow templates and multi-agent Canvas delegation patterns.
 
 ## 8. Zero Silent Errors
 *Errors must never be swallowed; anomalies must be surfaced loudly with context.*
@@ -115,6 +115,6 @@ Every principle below is tracked honestly against **what is verified today** and
 *Upgrading tools, testing prompts/models, or evolving a Canvas should always be one step away from clean reversal.*
 
 - **Verified today**:
-  - Single- and multi-node `TX_BEGIN`/`TX_ROLLBACK`, named `SNAPSHOT`/`RESTORE`, and atomic `taut_step` make state mutations cheap to test and undo.
+  - Single- and multi-node `TX_BEGIN`/`TX_ROLLBACK`, named `SNAPSHOT`/`RESTORE`, atomic `taut_step`, zero-residue dry-run `taut verify`, and safe-by-default dry-run `taut replay` (with opt-in `--apply`) make state mutations, upgrades, and debugging cheap to test and undo.
 - **Open goals**:
-  - Extend one-step reversibility to Canvas graph edits, tool upgrades (`taut verify`), and automated Kaizen replay (`taut replay`) so continuous improvement is effortless in daily use.
+  - Extend one-step reversibility to Canvas graph edits and reproducible package rollbacks.

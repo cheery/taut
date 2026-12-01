@@ -12,17 +12,19 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — P3.4 verified! Ready to pull P3.5 next.)*
+*(Empty — Phase 1, Phase 2 & Phase 3 complete! All 47/47 tests green.)*
 
 ---
 
-## Ready (Next Pull — Phase 3 Candidates, aligned with [`docs/principles.md`](docs/principles.md))
+## Ready (Next Pull)
 
-- [ ] **P3.5 — Automated Kaizen Replay (`taut replay`)**: Rewind to a logged snapshot from a Kaizen journal and deterministically re-run a failed step or Reactor wave.
+*(Empty — ready to plan Phase 4 priorities with the human operator.)*
 
 ---
 
 ## Done (Verified)
+
+- [x] **P3.5 — Automated Kaizen Replay (`taut replay`)**: Added Kaizen journal parser, pre-`from_seq` snapshot resolver, automatic Reactor wave extractor & trace comparator (`trace_match: identical | diverged`), and safe-by-default isolated replay engine ([`src/replay.rs`](src/replay.rs), optional `--apply` for live host rewind), wired into `taut replay` CLI and standalone `taut_replay` MCP tool. Verified 47/47 tests including [`tests/p3_5_kaizen_replay.rs`](tests/p3_5_kaizen_replay.rs).
 
 - [x] **P3.4 — Security Hardening (Default-Deny `pulls`, SHA-256 Binary Pinning, seccomp-bpf)**: Switched capability pulls to default-deny [`PullPolicy`](src/canvas.rs) (`none` unless targets or explicit `pulls: any` declared), added zero-dep FIPS 180-4 [`sha256`](src/sha256.rs) binary digest pinning (`sha256:` verified pre-exec & in `taut verify`, plus `taut hash <bin>` CLI), and added zero-dep static Linux [`seccomp-bpf`](src/seccomp.rs) baseline filter (`seccomp: baseline` default, blocking non-native ABIs and high-risk kernel syscalls with `EPERM`). Verified 44/44 tests including [`tests/p3_4_security_hardening.rs`](tests/p3_4_security_hardening.rs).
 

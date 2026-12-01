@@ -7,6 +7,7 @@ pub mod journal;
 pub mod json;
 pub mod landlock;
 pub mod linux;
+pub mod replay;
 pub mod seccomp;
 pub mod session;
 pub mod sha256;
