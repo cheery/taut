@@ -1,0 +1,7 @@
+[package]
+name = "taut"
+version = "0.1.0"
+edition = "2024"
+description = "Lean-philosophy inspired rootless pull-based Canvas supervisor for Linux"
+
+[dependencies]

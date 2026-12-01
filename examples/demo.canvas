@@ -1,0 +1,14 @@
+# Taut Spike 1 Demo Canvas
+#
+# Run on Ubuntu with real rootless cgroup.freeze:
+#   cargo build
+#   systemd-run --user --scope -p Delegate=yes -- ./target/debug/taut run examples/demo.canvas
+
+node: b
+cmd: ./target/debug/demo_node service
+cooldown_ms: 1500
+
+node: a
+cmd: ./target/debug/demo_node client b oneshot
+pinned: true
+cooldown_ms: 0

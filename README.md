@@ -18,8 +18,17 @@ Taut starts as a lightweight user-space supervisor daemon on standard Linux rath
 
 ## Status
 
-**Phase 0 — Founding Decisions Settled; Preparing Host Capability Probe.**
-v1 leads with a **strictly rootless Canvas Supervisor in Rust** for Taut-native components (see [`docs/decisions/0001-v1-scope-canvas-supervisor.md`](docs/decisions/0001-v1-scope-canvas-supervisor.md)). Active work and blockers live in [`KANBAN.md`](KANBAN.md).
+**Phase 1 — Spike 1 Complete (Rootless Pull Canvas Supervisor in Rust).**
+v1 leads with a **strictly rootless Canvas Supervisor in Rust** for Taut-native components (see [`docs/decisions/0001-v1-scope-canvas-supervisor.md`](docs/decisions/0001-v1-scope-canvas-supervisor.md)). Active work and next pull live in [`KANBAN.md`](KANBAN.md).
+
+### Quick Demo (Spike 1)
+
+```bash
+cargo test
+cargo build
+# With real rootless cgroup.freeze on Ubuntu:
+systemd-run --user --scope -p Delegate=yes -- ./target/debug/taut run examples/demo.canvas
+```
 
 ## Repository Map
 

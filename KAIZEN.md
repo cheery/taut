@@ -26,3 +26,14 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - **Ubuntu userns restriction**: `kernel.apparmor_restrict_unprivileged_userns = 1`. Good news: Canvas Supervisor v1 (capability fds, `pidfd_open`, Landlock ABI 8, delegated cgroup v2) does **not** need user namespaces! Note this for later OverlayFS work (will need an AppArmor profile on Ubuntu or alternative layering).
 - **Dev sandbox constraints**: Inside the AI command sandbox, `unshare` returns `ENOSYS`, `/run/user/1000` is hidden, and network is off. Implication: (1) Spike 1 can use zero external Cargo crates (`std` + tiny `linux.rs` syscall shim) for instant offline builds; (2) isolate process freezing behind a trait (`CgroupV2Freezer` for real host runs + explicit `ProcessGroupFreezer` test backend for sandboxed automated tests).
 - **Git**: Initialized on `main`, no commits yet.
+
+## 2026-12-01 — Session 1 (cont.): Spike 1 Verified
+
+- **What we built**: Zero-dependency Rust crate (`taut` + `demo_node` + `examples/demo.canvas`) implementing the 2-node Pull Canvas Supervisor. Builds cleanly in <2s offline.
+- **Key kernel design validated**:
+  - **Zero data-plane proxying + true kernel capability GC**: On `PULL <target>`, supervisor hands `(data_a, lease_w)` to requester A and `(data_b)` to target B via `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS`, then drops its copies. Kernel refcounting on the `pipe2(O_CLOEXEC)` lease guarantees immediate `POLLHUP` on `lease_r` in supervisor `poll()` when A drops the handle OR crashes with `SIGKILL` (even across transitive fd delegation).
+  - **Thaw before `SIGTERM`**: Frozen processes (`cgroup.freeze=1` or `SIGSTOP`) cannot handle `SIGTERM` while frozen; supervisor explicitly thaws before sending `SIGTERM`, then falls back to `cgroup.kill`/`SIGKILL` after grace timeout.
+  - **No silent crash restart loop**: On unexpected exit of a pinned node, supervisor unpins/stops cleanly and records `Exited` (Andon-aligned).
+- **Future cgroup v2 reminder**: Core cgroup v2 controls (`cgroup.freeze`, `cgroup.kill`) work in child cgroups even when the supervisor PID stays in the parent cgroup. When we later enable `cpu`/`memory`/`pids` resource limits in `cgroup.subtree_control`, the supervisor must first move itself into a sibling `taut-supervisor/` leaf cgroup to satisfy Linux's "no internal processes" rule.
+- **Git sandbox note**: `.git/` is mounted read-only in the standard AI sandbox; `git commit` requires explicit host permission (`BypassSandbox: true`).
+- **Live Ubuntu host verification**: User ran `systemd-run --user --scope -p Delegate=yes -- ./target/debug/taut run examples/demo.canvas` on `carbon`; `CgroupV2Controller` auto-detected `/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-*.scope` and executed real rootless `cgroup.freeze`, pull lifecycle, and clean teardown with zero errors.

@@ -1,0 +1,608 @@
+//! Pull-based Canvas Supervisor.
+//!
+//! Single-threaded, deterministic `poll()` event loop managing:
+//! - Declarative root pins (`pinned: true`)
+//! - Transitive capability pulls (`PULL <target>` -> `SOCK_SEQPACKET` + kernel lease pipe)
+//! - Hysteresis freeze/thaw (`cgroup.freeze` or explicit signal fallback)
+//! - Graceful teardown + `pidfd_open` reaping (zero zombies)
+
+use std::collections::BTreeMap;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::canvas::{Canvas, NodeSpec};
+use crate::client::TAUT_CTRL_FD_ENV;
+use crate::freezer::ProcessController;
+use crate::linux::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd};
+
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeState {
+    Stopped,
+    Running { pid: u32 },
+    Frozen { pid: u32, freeze_until: Instant },
+    Stopping { pid: u32, kill_at: Instant },
+}
+
+impl NodeState {
+    pub fn pid(&self) -> Option<u32> {
+        match *self {
+            NodeState::Stopped => None,
+            NodeState::Running { pid }
+            | NodeState::Frozen { pid, .. }
+            | NodeState::Stopping { pid, .. } => Some(pid),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupervisorEvent {
+    Spawned { node: String, pid: u32 },
+    PullGranted { from: String, to: String, lease_id: u64 },
+    LeaseReleased { from: String, to: String, lease_id: u64 },
+    Frozen { node: String, pid: u32 },
+    Thawed { node: String, pid: u32 },
+    Stopping { node: String, pid: u32 },
+    Killed { node: String, pid: u32 },
+    Exited { node: String, pid: u32, status: i32 },
+}
+
+struct Lease {
+    id: u64,
+    from: String,
+    read_fd: OwnedFd,
+}
+
+struct NodeRuntime {
+    spec: NodeSpec,
+    pinned: bool,
+    state: NodeState,
+    ctrl_fd: Option<OwnedFd>,
+    pidfd: Option<OwnedFd>,
+    inbound_leases: Vec<Lease>,
+}
+
+impl NodeRuntime {
+    fn has_demand(&self) -> bool {
+        self.pinned || !self.inbound_leases.is_empty()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PollTag {
+    Control(usize),
+    Pidfd(usize),
+    Lease(usize, u64),
+}
+
+pub struct Supervisor<C: ProcessController> {
+    nodes: Vec<NodeRuntime>,
+    index: BTreeMap<String, usize>,
+    controller: C,
+    next_lease_id: u64,
+    events: Vec<SupervisorEvent>,
+}
+
+impl<C: ProcessController> Supervisor<C> {
+    pub fn new(canvas: Canvas, controller: C) -> Self {
+        let mut nodes = Vec::with_capacity(canvas.nodes.len());
+        let mut index = BTreeMap::new();
+        for (i, (name, spec)) in canvas.nodes.into_iter().enumerate() {
+            let pinned = spec.pinned;
+            index.insert(name, i);
+            nodes.push(NodeRuntime {
+                spec,
+                pinned,
+                state: NodeState::Stopped,
+                ctrl_fd: None,
+                pidfd: None,
+                inbound_leases: Vec::new(),
+            });
+        }
+        Self {
+            nodes,
+            index,
+            controller,
+            next_lease_id: 1,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.controller.backend_name()
+    }
+
+    pub fn events(&self) -> &[SupervisorEvent] {
+        &self.events
+    }
+
+    pub fn node_state(&self, name: &str) -> Option<NodeState> {
+        self.index.get(name).map(|&i| self.nodes[i].state)
+    }
+
+    pub fn lease_count(&self, name: &str) -> Option<usize> {
+        self.index
+            .get(name)
+            .map(|&i| self.nodes[i].inbound_leases.len())
+    }
+
+    pub fn is_any_active(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| !matches!(n.state, NodeState::Stopped))
+    }
+
+    /// Pin a node as a Canvas GC root and reconcile immediately.
+    pub fn pin(&mut self, name: &str) -> io::Result<()> {
+        let idx = self.lookup(name)?;
+        self.nodes[idx].pinned = true;
+        self.reconcile_node(idx)
+    }
+
+    /// Unpin a node from the Canvas and reconcile immediately.
+    pub fn unpin(&mut self, name: &str) -> io::Result<()> {
+        let idx = self.lookup(name)?;
+        self.nodes[idx].pinned = false;
+        self.reconcile_node(idx)
+    }
+
+    /// Reconcile every node's actual state against its current demand (pinned + inbound leases).
+    pub fn reconcile_all(&mut self) -> io::Result<()> {
+        for idx in 0..self.nodes.len() {
+            self.reconcile_node(idx)?;
+        }
+        Ok(())
+    }
+
+    /// Run one deterministic `poll()` turn, bounded by `max_wait` and any pending hysteresis/kill deadline.
+    pub fn step(&mut self, max_wait: Duration) -> io::Result<()> {
+        let now = Instant::now();
+        self.process_timers(now)?;
+
+        let mut poll_fds: Vec<PollFd> = Vec::new();
+        let mut tags: Vec<PollTag> = Vec::new();
+
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if let Some(ref ctrl) = node.ctrl_fd {
+                poll_fds.push(PollFd {
+                    fd: ctrl.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::Control(idx));
+            }
+            if let Some(ref pidfd) = node.pidfd {
+                poll_fds.push(PollFd {
+                    fd: pidfd.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::Pidfd(idx));
+            }
+            for lease in &node.inbound_leases {
+                poll_fds.push(PollFd {
+                    fd: lease.read_fd.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::Lease(idx, lease.id));
+            }
+        }
+
+        let wait = self.compute_wait(now, max_wait);
+        let timeout_ms = wait.as_millis().min(i32::MAX as u128) as i32;
+
+        if poll_fds.is_empty() {
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            self.process_timers(Instant::now())?;
+            return Ok(());
+        }
+
+        let ready = linux::poll_fds(&mut poll_fds, timeout_ms)?;
+        if ready > 0 {
+            // Collect triggered events before mutating node vectors.
+            let mut expired_leases: Vec<(usize, u64)> = Vec::new();
+            let mut control_ready: Vec<usize> = Vec::new();
+            let mut exited_nodes: Vec<usize> = Vec::new();
+
+            for (pfd, tag) in poll_fds.iter().zip(tags.iter()) {
+                if pfd.revents == 0 {
+                    continue;
+                }
+                match *tag {
+                    PollTag::Lease(idx, lease_id) => {
+                        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL | POLLIN)) != 0 {
+                            expired_leases.push((idx, lease_id));
+                        }
+                    }
+                    PollTag::Control(idx) => {
+                        control_ready.push(idx);
+                    }
+                    PollTag::Pidfd(idx) => {
+                        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                            exited_nodes.push(idx);
+                        }
+                    }
+                }
+            }
+
+            // 1. Handle capability lease drops first (kernel-GC demand loss).
+            for (idx, lease_id) in expired_leases {
+                self.drop_lease(idx, lease_id)?;
+            }
+
+            // 2. Handle control requests (`PULL <target>`) from running nodes.
+            for idx in control_ready {
+                self.handle_control_message(idx)?;
+            }
+
+            // 3. Handle exited processes via pidfd + non-blocking waitpid.
+            for idx in exited_nodes {
+                self.reap_node(idx)?;
+            }
+        }
+
+        self.process_timers(Instant::now())?;
+        Ok(())
+    }
+
+    /// Gracefully stop and reap all remaining processes (useful for clean shutdown / Drop).
+    pub fn shutdown_all(&mut self) -> io::Result<()> {
+        for node in &mut self.nodes {
+            node.pinned = false;
+            node.inbound_leases.clear();
+        }
+        for idx in 0..self.nodes.len() {
+            match self.nodes[idx].state {
+                NodeState::Running { pid } => {
+                    self.start_stopping(idx, pid)?;
+                }
+                NodeState::Frozen { pid, .. } => {
+                    let name = self.nodes[idx].spec.name.clone();
+                    let _ = self.controller.thaw(&name, pid);
+                    self.start_stopping(idx, pid)?;
+                }
+                NodeState::Stopping { .. } | NodeState::Stopped => {}
+            }
+        }
+        let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT + Duration::from_millis(500);
+        while self.is_any_active() && Instant::now() < deadline {
+            self.step(Duration::from_millis(20))?;
+        }
+        // Final hard kill safety net.
+        for idx in 0..self.nodes.len() {
+            if let Some(pid) = self.nodes[idx].state.pid() {
+                let name = self.nodes[idx].spec.name.clone();
+                let _ = self.controller.kill(&name, pid);
+                let _ = self.reap_node(idx);
+            }
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, name: &str) -> io::Result<usize> {
+        self.index.get(name).copied().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("unknown node '{name}'"))
+        })
+    }
+
+    fn compute_wait(&self, now: Instant, max_wait: Duration) -> Duration {
+        let mut earliest = max_wait;
+        for node in &self.nodes {
+            let deadline = match node.state {
+                NodeState::Frozen { freeze_until, .. } => Some(freeze_until),
+                NodeState::Stopping { kill_at, .. } => Some(kill_at),
+                _ => None,
+            };
+            if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(now);
+                if rem < earliest {
+                    earliest = rem;
+                }
+            }
+        }
+        earliest
+    }
+
+    fn process_timers(&mut self, now: Instant) -> io::Result<()> {
+        for idx in 0..self.nodes.len() {
+            match self.nodes[idx].state {
+                NodeState::Frozen { pid, freeze_until } if now >= freeze_until => {
+                    if !self.nodes[idx].has_demand() {
+                        // Thaw before SIGTERM so the process can actually handle graceful shutdown.
+                        let name = self.nodes[idx].spec.name.clone();
+                        self.controller.thaw(&name, pid)?;
+                        self.start_stopping(idx, pid)?;
+                    }
+                }
+                NodeState::Stopping { pid, kill_at } if now >= kill_at => {
+                    let name = self.nodes[idx].spec.name.clone();
+                    self.controller.kill(&name, pid)?;
+                    self.events.push(SupervisorEvent::Killed { node: name, pid });
+                    // Push kill_at out so we don't spam kill before pidfd fires.
+                    self.nodes[idx].state = NodeState::Stopping {
+                        pid,
+                        kill_at: now + Duration::from_secs(60),
+                    };
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_node(&mut self, idx: usize) -> io::Result<()> {
+        let demand = self.nodes[idx].has_demand();
+        match (demand, self.nodes[idx].state) {
+            (true, NodeState::Stopped) => {
+                self.spawn_node(idx)?;
+            }
+            (true, NodeState::Frozen { pid, .. }) => {
+                let name = self.nodes[idx].spec.name.clone();
+                self.controller.thaw(&name, pid)?;
+                self.nodes[idx].state = NodeState::Running { pid };
+                self.events.push(SupervisorEvent::Thawed { node: name, pid });
+            }
+            (true, NodeState::Stopping { pid, .. }) => {
+                // Force-finish stopping old instance, reap it, then spawn fresh.
+                let name = self.nodes[idx].spec.name.clone();
+                let _ = self.controller.kill(&name, pid);
+                for _ in 0..50 {
+                    if self.reap_node(idx)? {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if matches!(self.nodes[idx].state, NodeState::Stopped) {
+                    self.spawn_node(idx)?;
+                }
+            }
+            (false, NodeState::Running { pid }) => {
+                let cooldown = self.nodes[idx].spec.cooldown;
+                if !cooldown.is_zero() {
+                    let name = self.nodes[idx].spec.name.clone();
+                    self.controller.freeze(&name, pid)?;
+                    self.nodes[idx].state = NodeState::Frozen {
+                        pid,
+                        freeze_until: Instant::now() + cooldown,
+                    };
+                    self.events.push(SupervisorEvent::Frozen { node: name, pid });
+                } else {
+                    self.start_stopping(idx, pid)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn spawn_node(&mut self, idx: usize) -> io::Result<()> {
+        let (sup_ctrl, child_ctrl) = linux::seqpacket_pair()?;
+        let child_ctrl_raw = child_ctrl.as_raw_fd();
+
+        let spec = &self.nodes[idx].spec;
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .env(TAUT_CTRL_FD_ENV, child_ctrl_raw.to_string())
+            .stdin(Stdio::null());
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+
+        // Put child into its own session/process group and allow it to inherit child_ctrl_raw.
+        unsafe {
+            cmd.pre_exec(move || {
+                linux::start_new_session()?;
+                linux::clear_cloexec(child_ctrl_raw)?;
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        // Forget Rust's Child wrapper without closing anything; we own reaping via pidfd + waitpid.
+        std::mem::forget(child);
+        // Close child's end of the control socket in the supervisor.
+        drop(child_ctrl);
+
+        let pidfd = linux::pidfd_open(pid)?;
+        let name = self.nodes[idx].spec.name.clone();
+        self.controller.attach(&name, pid)?;
+
+        self.nodes[idx].ctrl_fd = Some(sup_ctrl);
+        self.nodes[idx].pidfd = Some(pidfd);
+        self.nodes[idx].state = NodeState::Running { pid };
+        self.events.push(SupervisorEvent::Spawned { node: name, pid });
+        Ok(())
+    }
+
+    fn start_stopping(&mut self, idx: usize, pid: u32) -> io::Result<()> {
+        let name = self.nodes[idx].spec.name.clone();
+        // Close control socket to signal EOF cleanly as well.
+        self.nodes[idx].ctrl_fd = None;
+        self.controller.terminate(&name, pid)?;
+        self.nodes[idx].state = NodeState::Stopping {
+            pid,
+            kill_at: Instant::now() + GRACEFUL_STOP_TIMEOUT,
+        };
+        self.events.push(SupervisorEvent::Stopping { node: name, pid });
+        Ok(())
+    }
+
+    fn handle_control_message(&mut self, from_idx: usize) -> io::Result<()> {
+        let Some(ctrl_raw) = self.nodes[from_idx].ctrl_fd.as_ref().map(|f| f.as_raw_fd()) else {
+            return Ok(());
+        };
+        match linux::recv_packet_with_fds(ctrl_raw) {
+            Ok(None) => {
+                // Peer closed its control socket cleanly.
+                self.nodes[from_idx].ctrl_fd = None;
+                Ok(())
+            }
+            Ok(Some((bytes, _fds))) => {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(target_name) = text.trim().strip_prefix("PULL ") {
+                    let target_name = target_name.trim();
+                    self.handle_pull_request(from_idx, target_name)
+                } else {
+                    let _ = linux::send_text(ctrl_raw, "ERR unknown command");
+                    Ok(())
+                }
+            }
+            Err(_) => {
+                self.nodes[from_idx].ctrl_fd = None;
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_pull_request(&mut self, from_idx: usize, target_name: &str) -> io::Result<()> {
+        let from_ctrl = match self.nodes[from_idx].ctrl_fd.as_ref() {
+            Some(f) => f.as_raw_fd(),
+            None => return Ok(()),
+        };
+        let Some(&target_idx) = self.index.get(target_name) else {
+            let _ = linux::send_text(from_ctrl, &format!("ERR unknown node {target_name}"));
+            return Ok(());
+        };
+
+        let (data_a, data_b) = linux::seqpacket_pair()?;
+        let (lease_r, lease_w) = linux::lease_pipe()?;
+
+        let lease_id = self.next_lease_id;
+        self.next_lease_id += 1;
+        let from_name = self.nodes[from_idx].spec.name.clone();
+        let to_name = self.nodes[target_idx].spec.name.clone();
+
+        // Register demand BEFORE reconciling so target spawns or thaws cleanly.
+        self.nodes[target_idx].inbound_leases.push(Lease {
+            id: lease_id,
+            from: from_name.clone(),
+            read_fd: lease_r,
+        });
+
+        if let Err(e) = self.reconcile_node(target_idx) {
+            self.nodes[target_idx]
+                .inbound_leases
+                .retain(|l| l.id != lease_id);
+            let _ = linux::send_text(from_ctrl, &format!("ERR failed to start {to_name}: {e}"));
+            return Ok(());
+        }
+
+        let target_ctrl = match self.nodes[target_idx].ctrl_fd.as_ref() {
+            Some(f) => f.as_raw_fd(),
+            None => {
+                self.nodes[target_idx]
+                    .inbound_leases
+                    .retain(|l| l.id != lease_id);
+                let _ = linux::send_text(from_ctrl, &format!("ERR {to_name} control unavailable"));
+                return Ok(());
+            }
+        };
+
+        // Deliver server end of direct data channel to target B.
+        if let Err(e) = linux::send_packet_with_fds(
+            target_ctrl,
+            format!("ACCEPT {from_name}").as_bytes(),
+            &[data_b.as_raw_fd()],
+        ) {
+            self.nodes[target_idx]
+                .inbound_leases
+                .retain(|l| l.id != lease_id);
+            let _ = self.reconcile_node(target_idx);
+            let _ = linux::send_text(from_ctrl, &format!("ERR accept failed: {e}"));
+            return Ok(());
+        }
+
+        // Deliver client end of direct data channel + exclusive lease write fd to requester A.
+        if linux::send_packet_with_fds(
+            from_ctrl,
+            format!("GRANT {to_name}").as_bytes(),
+            &[data_a.as_raw_fd(), lease_w.as_raw_fd()],
+        )
+        .is_err()
+        {
+            self.nodes[target_idx]
+                .inbound_leases
+                .retain(|l| l.id != lease_id);
+            let _ = self.reconcile_node(target_idx);
+            return Ok(());
+        }
+
+        // Crucial: supervisor drops data_a, data_b, and lease_w immediately so only A owns lease_w.
+        drop(data_a);
+        drop(data_b);
+        drop(lease_w);
+
+        self.events.push(SupervisorEvent::PullGranted {
+            from: from_name,
+            to: to_name,
+            lease_id,
+        });
+        Ok(())
+    }
+
+    fn drop_lease(&mut self, target_idx: usize, lease_id: u64) -> io::Result<()> {
+        if let Some(pos) = self.nodes[target_idx]
+            .inbound_leases
+            .iter()
+            .position(|l| l.id == lease_id)
+        {
+            let lease = self.nodes[target_idx].inbound_leases.swap_remove(pos);
+            let to_name = self.nodes[target_idx].spec.name.clone();
+            self.events.push(SupervisorEvent::LeaseReleased {
+                from: lease.from,
+                to: to_name,
+                lease_id,
+            });
+            self.reconcile_node(target_idx)?;
+        }
+        Ok(())
+    }
+
+    fn reap_node(&mut self, idx: usize) -> io::Result<bool> {
+        let Some(pid) = self.nodes[idx].state.pid() else {
+            return Ok(true);
+        };
+        match linux::try_reap(pid) {
+            Ok(Some(status)) => {
+                let name = self.nodes[idx].spec.name.clone();
+                self.nodes[idx].ctrl_fd = None;
+                self.nodes[idx].pidfd = None;
+                self.nodes[idx].state = NodeState::Stopped;
+                // Unpin on unexpected crash so we don't spin-loop restarting (Andon principle).
+                self.nodes[idx].pinned = false;
+                let _ = self.controller.cleanup(&name);
+                self.events.push(SupervisorEvent::Exited {
+                    node: name,
+                    pid,
+                    status,
+                });
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) if e.raw_os_error() == Some(10) => {
+                // ECHILD: already reaped
+                let name = self.nodes[idx].spec.name.clone();
+                self.nodes[idx].ctrl_fd = None;
+                self.nodes[idx].pidfd = None;
+                self.nodes[idx].state = NodeState::Stopped;
+                let _ = self.controller.cleanup(&name);
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<C: ProcessController> Drop for Supervisor<C> {
+    fn drop(&mut self) {
+        let _ = self.shutdown_all();
+    }
+}

@@ -1,0 +1,381 @@
+//! Minimal, zero-dependency Linux syscall wrappers for Taut's core primitives:
+//! - `AF_UNIX` `SOCK_SEQPACKET` socket pairs (kernel-framed messaging)
+//! - `SCM_RIGHTS` file-descriptor capability passing
+//! - `pipe2(O_CLOEXEC)` kernel-refcounted capability leases
+//! - `pidfd_open` race-free process lifecycle handles
+//! - `poll` deterministic event loop multiplexing
+//! - `setsid`, `kill`, `waitpid` process group & reaping helpers
+
+use std::ffi::c_void;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+pub const AF_UNIX: i32 = 1;
+pub const SOCK_SEQPACKET: i32 = 5;
+pub const SOCK_CLOEXEC: i32 = 0o2000000;
+pub const O_CLOEXEC: i32 = 0o2000000;
+
+pub const SOL_SOCKET: i32 = 1;
+pub const SCM_RIGHTS: i32 = 1;
+pub const MSG_NOSIGNAL: i32 = 0x4000;
+pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+
+pub const F_GETFD: i32 = 1;
+pub const F_SETFD: i32 = 2;
+pub const FD_CLOEXEC: i32 = 1;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+
+pub const SIGKILL: i32 = 9;
+pub const SIGTERM: i32 = 15;
+pub const SIGCONT: i32 = 18;
+pub const SIGSTOP: i32 = 19;
+
+pub const WNOHANG: i32 = 1;
+
+#[cfg(target_arch = "x86_64")]
+const SYS_PIDFD_OPEN: i64 = 434;
+#[cfg(target_arch = "aarch64")]
+const SYS_PIDFD_OPEN: i64 = 434;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PollFd {
+    pub fd: RawFd,
+    pub events: i16,
+    pub revents: i16,
+}
+
+#[repr(C)]
+struct IoVec {
+    iov_base: *mut c_void,
+    iov_len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    msg_name: *mut c_void,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: *mut IoVec,
+    msg_iovlen: usize,
+    msg_control: *mut c_void,
+    msg_controllen: usize,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[repr(C)]
+struct CMsgHdr {
+    cmsg_len: usize,
+    cmsg_level: i32,
+    cmsg_type: i32,
+}
+
+const fn cmsg_align(len: usize) -> usize {
+    let align = std::mem::size_of::<usize>();
+    (len + align - 1) & !(align - 1)
+}
+
+const fn cmsg_space(data_len: usize) -> usize {
+    cmsg_align(std::mem::size_of::<CMsgHdr>()) + cmsg_align(data_len)
+}
+
+const fn cmsg_len(data_len: usize) -> usize {
+    cmsg_align(std::mem::size_of::<CMsgHdr>()) + data_len
+}
+
+unsafe extern "C" {
+    fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
+    fn recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    fn syscall(number: i64, ...) -> i64;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn setsid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn waitpid(pid: i32, wstatus: *mut i32, options: i32) -> i32;
+}
+
+/// Create a connected pair of `AF_UNIX` `SOCK_SEQPACKET` sockets with `SOCK_CLOEXEC`.
+pub fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1i32; 2];
+    let rc = unsafe { socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds.as_mut_ptr()) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Create an `O_CLOEXEC` pipe `(read_end, write_end)` used as a kernel-refcounted capability lease.
+pub fn lease_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1i32; 2];
+    let rc = unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Open a race-free `pidfd` for a process.
+pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { syscall(SYS_PIDFD_OPEN, pid as i32, 0u32) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Clear `FD_CLOEXEC` on an fd (used in `pre_exec` right before `exec` to hand a child its control fd).
+pub fn clear_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { fcntl(fd, F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { fcntl(fd, F_SETFD, flags & !FD_CLOEXEC) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Start a new session/process group (async-signal-safe, suitable for `pre_exec`).
+pub fn start_new_session() -> io::Result<()> {
+    let rc = unsafe { setsid() };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Send a signal to a PID (positive) or process group (negative `-pgid`).
+pub fn send_signal(pid_or_neg_pgid: i32, sig: i32) -> io::Result<()> {
+    let rc = unsafe { kill(pid_or_neg_pgid, sig) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Non-blocking waitpid; returns `Ok(Some(status))` if reaped, `Ok(None)` if still running.
+pub fn try_reap(pid: u32) -> io::Result<Option<i32>> {
+    let mut status: i32 = 0;
+    let rc = unsafe { waitpid(pid as i32, &mut status, WNOHANG) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if rc == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(status))
+    }
+}
+
+/// Wait on a slice of `PollFd`s with timeout in milliseconds (`-1` = infinite).
+/// Automatically retries on `EINTR`.
+pub fn poll_fds(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
+    loop {
+        let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as u64, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(rc as usize);
+    }
+}
+
+const MAX_PASSED_FDS: usize = 8;
+
+/// Send a framed byte payload plus up to 8 file descriptors over a `SOCK_SEQPACKET` socket.
+pub fn send_packet_with_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<usize> {
+    if fds.len() > MAX_PASSED_FDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many fds for single SCM_RIGHTS message",
+        ));
+    }
+    let mut iov = IoVec {
+        iov_base: payload.as_ptr() as *mut c_void,
+        iov_len: payload.len(),
+    };
+
+    // Align control buffer to usize boundary.
+    const CTRL_WORDS: usize = cmsg_space(MAX_PASSED_FDS * std::mem::size_of::<RawFd>())
+        / std::mem::size_of::<usize>()
+        + 1;
+    let mut ctrl_buf = [0usize; CTRL_WORDS];
+
+    let (msg_control, msg_controllen) = if fds.is_empty() {
+        (std::ptr::null_mut(), 0)
+    } else {
+        let data_bytes = std::mem::size_of_val(fds);
+        let cmsg_ptr = ctrl_buf.as_mut_ptr() as *mut CMsgHdr;
+        unsafe {
+            (*cmsg_ptr).cmsg_len = cmsg_len(data_bytes);
+            (*cmsg_ptr).cmsg_level = SOL_SOCKET;
+            (*cmsg_ptr).cmsg_type = SCM_RIGHTS;
+            let data_ptr = (cmsg_ptr as *mut u8).add(cmsg_align(std::mem::size_of::<CMsgHdr>()))
+                as *mut RawFd;
+            std::ptr::copy_nonoverlapping(fds.as_ptr(), data_ptr, fds.len());
+        }
+        (ctrl_buf.as_mut_ptr() as *mut c_void, cmsg_space(data_bytes))
+    };
+
+    let msg = MsgHdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control,
+        msg_controllen,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+
+    loop {
+        let rc = unsafe { sendmsg(sock, &msg, MSG_NOSIGNAL) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(rc as usize);
+    }
+}
+
+/// Receive a framed message and any attached `SCM_RIGHTS` fds from a `SOCK_SEQPACKET` socket.
+/// Returns `Ok(None)` on clean EOF (peer closed).
+pub fn recv_packet_with_fds(sock: RawFd) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
+    let mut buf = vec![0u8; 4096];
+    let mut iov = IoVec {
+        iov_base: buf.as_mut_ptr() as *mut c_void,
+        iov_len: buf.len(),
+    };
+
+    const CTRL_WORDS: usize = cmsg_space(MAX_PASSED_FDS * std::mem::size_of::<RawFd>())
+        / std::mem::size_of::<usize>()
+        + 1;
+    let mut ctrl_buf = [0usize; CTRL_WORDS];
+
+    let mut msg = MsgHdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: ctrl_buf.as_mut_ptr() as *mut c_void,
+        msg_controllen: std::mem::size_of_val(&ctrl_buf),
+        msg_flags: 0,
+        _pad1: 0,
+    };
+
+    let n = loop {
+        let rc = unsafe { recvmsg(sock, &mut msg, MSG_CMSG_CLOEXEC) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break rc as usize;
+    };
+
+    if n == 0 {
+        return Ok(None);
+    }
+    buf.truncate(n);
+
+    let mut received_fds = Vec::new();
+    let ctrl_base = ctrl_buf.as_ptr() as *const u8;
+    let ctrl_end = msg.msg_controllen;
+    let hdr_aligned = cmsg_align(std::mem::size_of::<CMsgHdr>());
+    let mut offset = 0usize;
+
+    while offset + std::mem::size_of::<CMsgHdr>() <= ctrl_end {
+        let cmsg = unsafe { &*(ctrl_base.add(offset) as *const CMsgHdr) };
+        if cmsg.cmsg_len < hdr_aligned || offset + cmsg.cmsg_len > ctrl_end {
+            break;
+        }
+        if cmsg.cmsg_level == SOL_SOCKET && cmsg.cmsg_type == SCM_RIGHTS {
+            let data_len = cmsg.cmsg_len - hdr_aligned;
+            let count = data_len / std::mem::size_of::<RawFd>();
+            let data_ptr = unsafe { ctrl_base.add(offset + hdr_aligned) as *const RawFd };
+            for i in 0..count {
+                let raw = unsafe { std::ptr::read_unaligned(data_ptr.add(i)) };
+                received_fds.push(unsafe { OwnedFd::from_raw_fd(raw) });
+            }
+        }
+        let step = cmsg_align(cmsg.cmsg_len);
+        if step == 0 {
+            break;
+        }
+        offset += step;
+    }
+
+    Ok(Some((buf, received_fds)))
+}
+
+/// Convenience helper for sending a UTF-8 text card without fds.
+pub fn send_text(sock: RawFd, text: &str) -> io::Result<()> {
+    send_packet_with_fds(sock, text.as_bytes(), &[])?;
+    Ok(())
+}
+
+/// Check if an fd is already closed/broken on the peer side (`POLLHUP`/`POLLERR`) without blocking.
+pub fn is_peer_closed(fd: &OwnedFd) -> io::Result<bool> {
+    let mut pfd = [PollFd {
+        fd: fd.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    }];
+    poll_fds(&mut pfd, 0)?;
+    Ok((pfd[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seqpacket_and_scm_rights_roundtrip() {
+        let (a, b) = seqpacket_pair().expect("seqpacket_pair");
+        let (lease_r, lease_w) = lease_pipe().expect("lease_pipe");
+
+        assert!(!is_peer_closed(&lease_r).unwrap());
+
+        send_packet_with_fds(a.as_raw_fd(), b"GRANT\n\nnode=b", &[lease_w.as_raw_fd()])
+            .expect("sendmsg");
+        // Drop supervisor's copy of lease_w; receiver now exclusively owns the lease!
+        drop(lease_w);
+
+        let (payload, fds) = recv_packet_with_fds(b.as_raw_fd())
+            .expect("recvmsg")
+            .expect("non-eof");
+        assert_eq!(payload, b"GRANT\n\nnode=b");
+        assert_eq!(fds.len(), 1);
+
+        // Lease is still open while receiver holds the received fd.
+        assert!(!is_peer_closed(&lease_r).unwrap());
+
+        // Dropping receiver's fd triggers immediate kernel POLLHUP on lease_r!
+        drop(fds);
+        assert!(is_peer_closed(&lease_r).unwrap());
+    }
+
+    #[test]
+    fn pidfd_open_works_for_self() {
+        let pidfd = pidfd_open(std::process::id()).expect("pidfd_open");
+        assert!(pidfd.as_raw_fd() >= 0);
+    }
+}
