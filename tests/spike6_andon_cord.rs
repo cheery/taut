@@ -119,9 +119,9 @@ fn component_andon_freezes_canvas_gates_new_work_and_clears_cleanly() {
         &canvas_path,
         format!(
             "node: store\ncmd: {} stateful-service\nstate_dir: {}\ncooldown_ms: 500\n\n\
-             node: worker\ncmd: {} client store hold\npinned: true\n\n\
+             node: worker\ncmd: {} client store hold\npulls: store\npinned: true\n\n\
              node: sentinel\ncmd: {} andon-trigger \"invariant-breach\"\npinned: false\n\n\
-             node: extra\ncmd: {} client store oneshot\npinned: false\n",
+             node: extra\ncmd: {} client store oneshot\npulls: store\npinned: false\n",
             demo_bin(),
             state_dir.display(),
             demo_bin(),

@@ -13,6 +13,7 @@ cooldown_ms: 1000
 
 node: probe
 cmd: ./target/debug/demo_node probe-client store - inc
+pulls: store
 pinned: true
 sandbox: landlock
 cooldown_ms: 0

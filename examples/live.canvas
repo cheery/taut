@@ -21,6 +21,7 @@ cooldown_ms: 5000
 
 node: worker
 cmd: ./target/debug/demo_node client store hold
+pulls: store
 pinned: false
 sandbox: landlock
 cooldown_ms: 0

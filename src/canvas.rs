@@ -32,6 +32,45 @@ pub enum SandboxMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeccompMode {
+    /// Enforce static Linux `seccomp-bpf` baseline filter blocking high-risk kernel syscalls.
+    #[default]
+    Baseline,
+    /// Explicitly disable seccomp-bpf syscall filtering.
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullPolicy {
+    /// Explicit capability whitelist (empty = `pulls: none`, the secure default-deny policy).
+    AllowList(Vec<String>),
+    /// Explicitly opt-in unconstrained runtime pulls (`pulls: any`).
+    Any,
+}
+
+impl Default for PullPolicy {
+    fn default() -> Self {
+        PullPolicy::AllowList(Vec::new())
+    }
+}
+
+impl PullPolicy {
+    pub fn allows(&self, target: &str) -> bool {
+        match self {
+            PullPolicy::Any => true,
+            PullPolicy::AllowList(list) => list.iter().any(|t| t == target),
+        }
+    }
+
+    pub fn allow_list(&self) -> Option<&[String]> {
+        match self {
+            PullPolicy::AllowList(list) => Some(list.as_slice()),
+            PullPolicy::Any => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResourceLimits {
     /// Maximum memory in bytes (`memory.max`).
     pub memory_max: Option<u64>,
@@ -74,8 +113,12 @@ pub struct NodeSpec {
     /// Whether Landlock blocks TCP bind/connect (false = deny TCP, true = External-Effect net allowed).
     pub allow_tcp: bool,
     pub sandbox: SandboxMode,
-    /// Optional explicit capability pull whitelist (`None` = unconstrained, `Some([])` = leaf node).
-    pub pulls: Option<Vec<String>>,
+    /// Linux seccomp-bpf syscall filter mode (`baseline` by default).
+    pub seccomp: SeccompMode,
+    /// Optional pinned lowercase 64-char SHA-256 hex digest of the executable verified before `exec`.
+    pub sha256: Option<String>,
+    /// Capability pull policy (default-deny `AllowList([])` unless targets or `any` are declared).
+    pub pulls: PullPolicy,
     /// Automatically pull the Canvas Andon cord if this node crashes unexpectedly.
     pub andon_on_crash: bool,
     /// Automatically pull the Canvas Andon cord if this node triggers a PullRejected violation.
@@ -106,7 +149,9 @@ impl NodeSpec {
             rw_paths: Vec::new(),
             allow_tcp: false,
             sandbox: SandboxMode::Landlock,
-            pulls: None,
+            seccomp: SeccompMode::Baseline,
+            sha256: None,
+            pulls: PullPolicy::default(),
             andon_on_crash: false,
             andon_on_reject: false,
             limits: ResourceLimits::default(),
@@ -164,7 +209,7 @@ impl Canvas {
             }
         }
         for (name, spec) in &self.nodes {
-            if let Some(ref targets) = spec.pulls {
+            if let Some(targets) = spec.pulls.allow_list() {
                 for target in targets {
                     if !self.nodes.contains_key(target) {
                         return Err(ParseError {
@@ -425,7 +470,7 @@ fn dfs_level(
     visiting.push(node.to_string());
     let mut max_dep: Option<usize> = None;
     if let Some(spec) = nodes.get(node)
-        && let Some(ref deps) = spec.pulls
+        && let Some(deps) = spec.pulls.allow_list()
     {
         for dep in deps {
             let dep_lvl = dfs_level(dep, nodes, visiting, visited, levels)?;
@@ -455,7 +500,9 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let mut rw_paths: Vec<PathBuf> = Vec::new();
     let mut allow_tcp = false;
     let mut sandbox = SandboxMode::Landlock;
-    let mut pulls: Option<Vec<String>> = None;
+    let mut seccomp = SeccompMode::Baseline;
+    let mut sha256: Option<String> = None;
+    let mut pulls = PullPolicy::default();
     let mut andon_on_crash = false;
     let mut andon_on_reject = false;
     let mut limits = ResourceLimits::default();
@@ -542,15 +589,47 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
                     }
                 };
             }
+            "seccomp" => {
+                seccomp = match val {
+                    "baseline" => SeccompMode::Baseline,
+                    "off" => SeccompMode::Off,
+                    other => {
+                        return Err(ParseError {
+                            message: format!(
+                                "invalid seccomp mode '{other}' (expected 'baseline' or 'off')"
+                            ),
+                        });
+                    }
+                };
+            }
+            "sha256" => {
+                let norm = val.to_ascii_lowercase();
+                if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ParseError {
+                        message: format!(
+                            "invalid sha256 digest '{val}' (expected 64 hexadecimal characters)"
+                        ),
+                    });
+                }
+                sha256 = Some(norm);
+            }
             "pulls" => {
-                let list = pulls.get_or_insert_with(Vec::new);
-                if val != "none" && !val.is_empty() {
-                    for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
-                        let t = tok.trim();
-                        if !t.is_empty() && !list.iter().any(|x| x == t) {
-                            list.push(t.to_string());
+                if val == "any" {
+                    pulls = PullPolicy::Any;
+                } else {
+                    let mut list = match pulls {
+                        PullPolicy::AllowList(v) => v,
+                        PullPolicy::Any => Vec::new(),
+                    };
+                    if val != "none" && !val.is_empty() {
+                        for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
+                            let t = tok.trim();
+                            if !t.is_empty() && !list.iter().any(|x| x == t) {
+                                list.push(t.to_string());
+                            }
                         }
                     }
+                    pulls = PullPolicy::AllowList(list);
                 }
             }
             "andon_on_crash" => {
@@ -640,6 +719,8 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         rw_paths,
         allow_tcp,
         sandbox,
+        seccomp,
+        sha256,
         pulls,
         andon_on_crash,
         andon_on_reject,
@@ -791,8 +872,42 @@ allow_tcp: true
         assert_eq!(levels["store"], 0);
         assert_eq!(levels["relay"], 1);
         assert_eq!(levels["a"], 2);
-        assert_eq!(canvas.nodes["store"].pulls, Some(vec![]));
-        assert_eq!(canvas.nodes["relay"].pulls, Some(vec!["store".to_string()]));
+        assert_eq!(canvas.nodes["store"].pulls, PullPolicy::AllowList(vec![]));
+        assert_eq!(
+            canvas.nodes["relay"].pulls,
+            PullPolicy::AllowList(vec!["store".to_string()])
+        );
+        assert_eq!(canvas.nodes["store"].seccomp, SeccompMode::Baseline);
+    }
+
+    #[test]
+    fn default_deny_pulls_sha256_and_seccomp_parsing() {
+        let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let src = format!(
+            "\
+node: leaf
+cmd: /bin/true
+sha256: {}
+
+node: broker
+cmd: /bin/true
+pulls: any
+seccomp: off
+",
+            valid_hash.to_uppercase()
+        );
+        let c = Canvas::parse(&src).expect("parse hardening fields");
+        assert_eq!(c.nodes["leaf"].pulls, PullPolicy::AllowList(vec![]));
+        assert!(!c.nodes["leaf"].pulls.allows("broker"));
+        assert_eq!(c.nodes["leaf"].sha256.as_deref(), Some(valid_hash));
+        assert_eq!(c.nodes["leaf"].seccomp, SeccompMode::Baseline);
+
+        assert_eq!(c.nodes["broker"].pulls, PullPolicy::Any);
+        assert!(c.nodes["broker"].pulls.allows("leaf"));
+        assert_eq!(c.nodes["broker"].seccomp, SeccompMode::Off);
+
+        let bad = Canvas::parse("node: a\ncmd: /bin/true\nsha256: not-a-hash\n");
+        assert!(bad.is_err());
     }
 
     #[test]

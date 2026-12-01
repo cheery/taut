@@ -172,11 +172,11 @@ fn runtime_cycle_guard_and_manifest_pull_acl() {
     fs::write(
         &canvas_path,
         format!(
-            "node: c\ncmd: {} relay a\ncooldown_ms: 0\n\n\
-             node: b\ncmd: {} relay c\ncooldown_ms: 0\n\n\
-             node: a\ncmd: {} probe-client b {} \"forward try-pull a\"\npinned: false\nrw_path: {}\n\n\
+            "node: c\ncmd: {} relay a\npulls: any\ncooldown_ms: 0\n\n\
+             node: b\ncmd: {} relay c\npulls: any\ncooldown_ms: 0\n\n\
+             node: a\ncmd: {} probe-client b {} \"forward try-pull a\"\npulls: any\npinned: false\nrw_path: {}\n\n\
              node: restricted\ncmd: {} relay b\npulls: none\ncooldown_ms: 0\n\n\
-             node: acl_tester\ncmd: {} probe-client restricted {} \"try-pull b\"\npinned: false\nrw_path: {}\n",
+             node: acl_tester\ncmd: {} probe-client restricted {} \"try-pull b\"\npulls: restricted\npinned: false\nrw_path: {}\n",
             demo_bin(),
             demo_bin(),
             demo_bin(),

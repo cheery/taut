@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::canvas::{Canvas, NodeSpec, SandboxMode, Wire};
+use crate::canvas::{Canvas, NodeSpec, PullPolicy, SandboxMode, SeccompMode, Wire};
 use crate::card::{Card, LogicalTag};
 use crate::client::{TAUT_CTRL_FD_ENV, TAUT_STATE_DIR_ENV};
 use crate::control::{ControlServer, format_event_card};
@@ -23,7 +23,9 @@ use crate::freezer::ProcessController;
 use crate::journal::Journal;
 use crate::landlock::{self, LandlockPolicy};
 use crate::linux::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd};
+use crate::seccomp;
 use crate::session::SessionState;
+use crate::sha256;
 use crate::snapshot::{SnapshotMeta, SnapshotStore};
 
 const QUIESCE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -966,7 +968,7 @@ impl<C: ProcessController> Supervisor<C> {
             if self.nodes[cur].spec.state_dir.is_some() {
                 stateful_names.push(self.nodes[cur].spec.name.clone());
             }
-            if let Some(ref pulls) = self.nodes[cur].spec.pulls {
+            if let Some(pulls) = self.nodes[cur].spec.pulls.allow_list() {
                 for dep in pulls {
                     if let Some(&dep_idx) = self.index.get(dep) {
                         stack.push(dep_idx);
@@ -1825,9 +1827,9 @@ impl<C: ProcessController> Supervisor<C> {
         for (lvl, _, idx) in order {
             let node = &self.nodes[idx];
             let declared = match &node.spec.pulls {
-                None => "any".to_string(),
-                Some(v) if v.is_empty() => "none".to_string(),
-                Some(v) => v.join(", "),
+                PullPolicy::Any => "any".to_string(),
+                PullPolicy::AllowList(v) if v.is_empty() => "none".to_string(),
+                PullPolicy::AllowList(v) => v.join(", "),
             };
             let active = match active_out.get(&idx) {
                 Some(targets) if !targets.is_empty() => {
@@ -2506,6 +2508,13 @@ impl<C: ProcessController> Supervisor<C> {
     }
 
     fn spawn_node(&mut self, idx: usize) -> io::Result<()> {
+        let spec = &self.nodes[idx].spec;
+
+        // Verify pinned executable SHA-256 content digest BEFORE allocating fds or forking.
+        if let Some(ref expected_hex) = spec.sha256 {
+            sha256::verify_executable_sha256(&spec.program, expected_hex)?;
+        }
+
         let (sup_ctrl, child_ctrl) = linux::seqpacket_pair()?;
         let child_ctrl_raw = child_ctrl.as_raw_fd();
         let (stderr_r, stderr_w) = linux::stderr_pipe()?;
@@ -2549,13 +2558,19 @@ impl<C: ProcessController> Supervisor<C> {
             cmd.env(k, v);
         }
 
-        // Put child into its own session/process group, expose child_ctrl_raw, and enact Landlock.
+        let seccomp_baseline = matches!(spec.seccomp, SeccompMode::Baseline);
+
+        // Put child into its own session/process group, expose child_ctrl_raw, and enact
+        // Landlock + baseline seccomp-bpf before execve (zero child heap allocations).
         unsafe {
             cmd.pre_exec(move || {
                 linux::start_new_session()?;
                 linux::clear_cloexec(child_ctrl_raw)?;
                 if let Some(ll_fd) = landlock_raw {
                     landlock::enforce_in_pre_exec(ll_fd)?;
+                }
+                if seccomp_baseline {
+                    seccomp::enforce_baseline_in_pre_exec()?;
                 }
                 Ok(())
             });
@@ -2724,10 +2739,8 @@ impl<C: ProcessController> Supervisor<C> {
             return Ok(());
         }
 
-        // 1. Enforce declared capability pull whitelist (if specified in Canvas manifest).
-        if let Some(ref allowed) = self.nodes[from_idx].spec.pulls
-            && !allowed.iter().any(|t| t == target_name)
-        {
+        // 1. Enforce default-deny capability pull policy (manifest whitelist unless `pulls: any`).
+        if !self.nodes[from_idx].spec.pulls.allows(target_name) {
             let reason =
                 format!("pull denied by manifest: {from_name} may not pull {target_name}");
             self.send_ctrl_reply(

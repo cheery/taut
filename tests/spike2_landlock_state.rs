@@ -12,7 +12,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use taut::canvas::{Canvas, NodeSpec, SandboxMode};
+use taut::canvas::{Canvas, NodeSpec, PullPolicy, SandboxMode};
 use taut::freezer::SignalGroupController;
 use taut::supervisor::{NodeState, Supervisor, SupervisorEvent};
 
@@ -87,6 +87,7 @@ fn landlock_enforces_explicit_state_boundary_and_persists_across_cold_restart() 
         format!("try-tcp {tcp_addr}"),
     ];
     probe1.pinned = true;
+    probe1.pulls = PullPolicy::AllowList(vec!["store".into()]);
     probe1.rw_paths = vec![client_out_dir.clone()];
 
     let mut probe2 = NodeSpec::new("probe2", demo_bin());
@@ -97,6 +98,7 @@ fn landlock_enforces_explicit_state_boundary_and_persists_across_cold_restart() 
         "inc".into(),
     ];
     probe2.pinned = false;
+    probe2.pulls = PullPolicy::AllowList(vec!["store".into()]);
     probe2.rw_paths = vec![client_out_dir.clone()];
 
     let mut canvas = Canvas::new();

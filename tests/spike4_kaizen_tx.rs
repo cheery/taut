@@ -108,7 +108,7 @@ fn transactional_rollback_commit_and_kaizen_time_travel() {
     for i in 1..=5 {
         let out_file = out_dir.join(format!("step{i}.txt"));
         canvas_src.push_str(&format!(
-            "node: step{i}\ncmd: {} probe-client store {} inc\npinned: false\nrw_path: {}\n\n",
+            "node: step{i}\ncmd: {} probe-client store {} inc\npulls: store\npinned: false\nrw_path: {}\n\n",
             demo_bin(),
             out_file.display(),
             out_dir.display()

@@ -12,18 +12,19 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — P3.3 verified! Ready to pull P3.4 next.)*
+*(Empty — P3.4 verified! Ready to pull P3.5 next.)*
 
 ---
 
 ## Ready (Next Pull — Phase 3 Candidates, aligned with [`docs/principles.md`](docs/principles.md))
 
-- [ ] **P3.4 — Security Hardening (Default-Deny `pulls`, SHA-256 Binary Pinning, seccomp-bpf)**: Tighten default manifest confinement and executable integrity checks.
 - [ ] **P3.5 — Automated Kaizen Replay (`taut replay`)**: Rewind to a logged snapshot from a Kaizen journal and deterministically re-run a failed step or Reactor wave.
 
 ---
 
 ## Done (Verified)
+
+- [x] **P3.4 — Security Hardening (Default-Deny `pulls`, SHA-256 Binary Pinning, seccomp-bpf)**: Switched capability pulls to default-deny [`PullPolicy`](src/canvas.rs) (`none` unless targets or explicit `pulls: any` declared), added zero-dep FIPS 180-4 [`sha256`](src/sha256.rs) binary digest pinning (`sha256:` verified pre-exec & in `taut verify`, plus `taut hash <bin>` CLI), and added zero-dep static Linux [`seccomp-bpf`](src/seccomp.rs) baseline filter (`seccomp: baseline` default, blocking non-native ABIs and high-risk kernel syscalls with `EPERM`). Verified 44/44 tests including [`tests/p3_4_security_hardening.rs`](tests/p3_4_security_hardening.rs).
 
 - [x] **P3.3 — Effortless Install Verification (`taut verify`)**: Added optional `verify_card:` / `verify_expect:` contract fields in [`src/canvas.rs`](src/canvas.rs), in-process [`Supervisor::probe_node_card`](src/supervisor.rs), disposable zero-residue verification engine ([`src/verify.rs`](src/verify.rs): redirects `state_dir` into temp sandbox, strips host `rw_path`, applies safe default resource limits, runs preflight + contract/launch smoke checks with clean per-node state reset, guarantees full cleanup), `taut verify` CLI, and standalone `taut_verify` MCP tool. Verified 40/40 tests including [`tests/p3_3_verify.rs`](tests/p3_3_verify.rs).
 

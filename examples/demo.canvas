@@ -10,5 +10,6 @@ cooldown_ms: 1500
 
 node: a
 cmd: ./target/debug/demo_node client b oneshot
+pulls: b
 pinned: true
 cooldown_ms: 0

@@ -10,12 +10,12 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::canvas::{Canvas, SandboxMode};
+use crate::canvas::{Canvas, SandboxMode, SeccompMode};
 use crate::freezer::ProcessController;
+use crate::sha256;
 use crate::supervisor::{NodeState, Supervisor};
 
 const DEFAULT_VERIFY_MEM_MAX: u64 = 256 * 1024 * 1024;
@@ -212,14 +212,20 @@ pub fn verify_canvas<C: ProcessController>(
 
     for (_, node_name) in targets {
         let spec = &canvas.nodes[&node_name];
-        let sandbox_str = match spec.sandbox {
-            SandboxMode::Landlock => "landlock",
-            SandboxMode::Off => "off",
+        let sandbox_str = match (spec.sandbox, spec.seccomp) {
+            (SandboxMode::Landlock, SeccompMode::Baseline) => "landlock+seccomp",
+            (SandboxMode::Landlock, SeccompMode::Off) => "landlock",
+            (SandboxMode::Off, SeccompMode::Baseline) => "seccomp",
+            (SandboxMode::Off, SeccompMode::Off) => "off",
         };
         let started = Instant::now();
 
-        // 1. Preflight check: executable exists and has execute permission.
-        if let Err(reason) = resolve_executable(&spec.program) {
+        // 1. Preflight check: executable exists, is executable, and matches pinned sha256 (if set).
+        let preflight_res = match spec.sha256 {
+            Some(ref expected) => sha256::verify_executable_sha256(&spec.program, expected),
+            None => sha256::resolve_executable(&spec.program),
+        };
+        if let Err(reason) = preflight_res {
             results.push(NodeVerifyResult {
                 node: node_name,
                 passed: false,
@@ -227,7 +233,7 @@ pub fn verify_canvas<C: ProcessController>(
                 sandbox: sandbox_str,
                 elapsed_ms: started.elapsed().as_millis(),
                 reply: None,
-                error: Some(reason),
+                error: Some(reason.to_string()),
                 stderr_tail: Vec::new(),
             });
             continue;
@@ -376,33 +382,6 @@ fn is_failure_card(reply: &str) -> bool {
         || reply.starts_with("status: failed")
         || reply.starts_with("status: spawn_error")
         || reply.starts_with("status: wait_error")
-}
-
-fn resolve_executable(program: &str) -> Result<PathBuf, String> {
-    let p = Path::new(program);
-    if program.contains('/') {
-        return check_exec_file(p)
-            .then(|| p.to_path_buf())
-            .ok_or_else(|| format!("executable not found or not executable: '{program}'"));
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(':') {
-            if dir.is_empty() {
-                continue;
-            }
-            let cand = Path::new(dir).join(program);
-            if check_exec_file(&cand) {
-                return Ok(cand);
-            }
-        }
-    }
-    Err(format!("executable '{program}' not found in PATH"))
-}
-
-fn check_exec_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

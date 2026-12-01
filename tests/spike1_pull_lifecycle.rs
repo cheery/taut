@@ -14,7 +14,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use taut::canvas::{Canvas, NodeSpec};
+use taut::canvas::{Canvas, NodeSpec, PullPolicy};
 use taut::freezer::SignalGroupController;
 use taut::linux;
 use taut::supervisor::{NodeState, Supervisor, SupervisorEvent};
@@ -45,6 +45,7 @@ fn client_spec(name: &str, target: &str, mode: &str, out_file: &PathBuf, pinned:
         out_file.to_string_lossy().into_owned(),
     ];
     spec.pinned = pinned;
+    spec.pulls = PullPolicy::AllowList(vec![target.into()]);
     spec.rw_paths = vec![std::env::temp_dir()];
     spec
 }

@@ -86,7 +86,7 @@ fn daemon_pin_unpin_status_watch_and_shutdown() {
         &canvas_path,
         format!(
             "node: store\ncmd: {} stateful-service\nstate_dir: {}\ncooldown_ms: 200\n\n\
-             node: worker\ncmd: {} client store hold\npinned: false\n",
+             node: worker\ncmd: {} client store hold\npulls: store\npinned: false\n",
             demo_bin(),
             state_dir.display(),
             demo_bin()
@@ -170,7 +170,7 @@ fn daemon_hot_reload_preserves_running_nodes_and_reconciles_diff() {
         &canvas_path,
         format!(
             "node: store\ncmd: {} stateful-service\nstate_dir: {}\ncooldown_ms: 500\n\n\
-             node: worker\ncmd: {} client store hold\npinned: true\n",
+             node: worker\ncmd: {} client store hold\npulls: store\npinned: true\n",
             demo_bin(),
             state_dir.display(),
             demo_bin()
@@ -191,8 +191,8 @@ fn daemon_hot_reload_preserves_running_nodes_and_reconciles_diff() {
         &canvas_path,
         format!(
             "node: store\ncmd: {} stateful-service\nstate_dir: {}\ncooldown_ms: 500\n\n\
-             node: worker\ncmd: {} client store hold\npinned: true\n\n\
-             node: c\ncmd: {} probe-client store {} inc\npinned: true\nrw_path: {}\n",
+             node: worker\ncmd: {} client store hold\npulls: store\npinned: true\n\n\
+             node: c\ncmd: {} probe-client store {} inc\npulls: store\npinned: true\nrw_path: {}\n",
             demo_bin(),
             state_dir.display(),
             demo_bin(),

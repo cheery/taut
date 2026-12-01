@@ -10,10 +10,9 @@ Every principle below is tracked honestly against **what is verified today** and
 
 - **Verified today**:
   - Landlock ABI 8 confines filesystem writes to explicit `TAUT_STATE_DIR` / `rw_path`, blocks undeclared TCP (`allow_tcp: false`), and scopes signals/abstract Unix sockets.
-  - Declared `pulls:` whitelists enforce capability ACLs; `in:`/`out:` ports and `wire:`s are statically validated against undeclared endpoints and zero-delay cycles.
-  - Live introspection via `STATUS`, `GRAPH`, `EVENTS`, `WATCH`, and the append-only Kaizen journal.
+  - Capability pulls are **default-deny** (`PullPolicy::AllowList([])` unless explicit targets or `pulls: any` are declared); `in:`/`out:` ports and `wire:`s are statically validated against undeclared endpoints and zero-delay cycles.
+  - Live introspection via `STATUS`, `GRAPH`, `FAULTS`, `LOGS`, `SESSION`, `EVENTS`, `WATCH`, and the append-only Kaizen journal.
 - **Open goals**:
-  - Make capability pulls **default-deny** (`pulls: none` unless explicitly listed, replacing the Phase 1 backward-compat open default).
   - Add lightweight port/card contract validation and a `taut inspect <node>` view showing effective Landlock paths, resource budgets, ports, and recent faults.
 
 ## 2. Effortless Install Verification
@@ -29,10 +28,9 @@ Every principle below is tracked honestly against **what is verified today** and
 *Security is a default architectural property, not an afterthought.*
 
 - **Verified today**:
-  - Strictly rootless (no privileged daemon); `PR_SET_NO_NEW_PRIVS` + Landlock enacted in `pre_exec` before `execve`; default-deny TCP; owner-only (`0600`) Unix control socket; explicit `TAUT_STATE_DIR` (no hidden state); cgroup v2 `memory.max`/`pids.max`/`cpu.max`; human-only `taut andon-clear` (withheld from `taut_mcp`).
+  - Strictly rootless (no privileged daemon); `PR_SET_NO_NEW_PRIVS` + Landlock ABI 8 + static `seccomp-bpf` baseline enacted in `pre_exec` before `execve`; default-deny `pulls` (`none`); default-deny TCP; optional pinned executable **SHA-256 content digests** (`sha256:` verified pre-exec and via `taut hash` / `taut verify`); owner-only (`0600`) Unix control socket; explicit `TAUT_STATE_DIR` (no hidden state); cgroup v2 `memory.max`/`pids.max`/`cpu.max`; human-only `taut andon-clear` (withheld from `taut_mcp`).
 - **Open goals**:
-  - Pin expected executable **SHA-256 content digests** in Canvas manifests (verify before `exec`).
-  - Add an opt-in/default **seccomp-bpf** baseline syscall filter for Taut-native components.
+  - Optional stricter per-component seccomp allowlists and content-addressed package bundles.
 
 ## 4. No Central Server by Default
 *Local-first architecture with no mandatory central server.*
@@ -57,9 +55,9 @@ Every principle below is tracked honestly against **what is verified today** and
 *Minimize attack surface and contain blast radius at the kernel boundary.*
 
 - **Verified today**:
-  - Zero third-party Rust dependencies (minimal supply-chain attack surface); no listening network ports by default; rootless execution; Landlock FS/TCP/signal/abstract-socket isolation; cgroup v2 OOM and fork-bomb (`pids.max`) containment.
+  - Zero third-party Rust dependencies (minimal supply-chain attack surface); no listening network ports by default; rootless execution; Landlock FS/TCP/signal/abstract-socket isolation; default **`seccomp-bpf` baseline** syscall filter (blocking non-native ABIs and 26 high-risk kernel syscalls with `EPERM`); **default-deny `pulls`**; **SHA-256 executable pinning**; cgroup v2 OOM and fork-bomb (`pids.max`) containment.
 - **Open goals**:
-  - Combine Landlock + **seccomp-bpf** + **executable digest verification** + **default-deny `pulls`** + optional mount/PID namespace isolation (where host AppArmor permits).
+  - Optional mount/PID namespace isolation (where host AppArmor permits).
 
 ## 7. Designed for AI Collaboration
 *Structured, transactional, bounded, and auditable for human + AI workflows.*

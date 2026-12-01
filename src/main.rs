@@ -8,6 +8,7 @@ use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_c
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
 use taut::journal::Journal;
 use taut::linux;
+use taut::sha256;
 use taut::supervisor::Supervisor;
 use taut::verify::{VerifyOptions, verify_canvas};
 
@@ -223,6 +224,13 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
+        Some("hash") => {
+            let program = require_arg(&args, 2, "taut hash <binary>")?;
+            let resolved = sha256::resolve_executable(program)?;
+            let digest = sha256::sha256_file(&resolved)?;
+            println!("sha256: {digest}");
+            Ok(())
+        }
         _ => {
             print_usage();
             std::process::exit(2);
@@ -250,7 +258,7 @@ fn print_usage() {
     eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
-    eprintln!("  taut journal <log_file>");
+    eprintln!("  taut journal <log_file> | hash <binary>");
 }
 
 fn require_arg<'a>(args: &'a [String], idx: usize, usage: &str) -> io::Result<&'a str> {

@@ -194,6 +194,21 @@ fn run_stateful_service(client: TautClient) -> io::Result<()> {
                             Ok(s) => format!("OK len={}", s.len()),
                             Err(e) => format!("DENIED errno={}", e.raw_os_error().unwrap_or(-1)),
                         }
+                    } else if cmd == "try-seccomp" {
+                        // Probe a baseline-blocked syscall (`io_uring_setup` = 425):
+                        // under `seccomp: baseline` the kernel returns EPERM (1) before the
+                        // syscall handler runs; under `seccomp: off` it reaches io_uring and
+                        // fails with EFAULT (14) / EINVAL (22) instead of EPERM.
+                        unsafe extern "C" {
+                            fn syscall(number: i64, ...) -> i64;
+                        }
+                        let rc = unsafe { syscall(425i64, 0u32, 0usize) };
+                        if rc == 0 {
+                            "OK".to_string()
+                        } else {
+                            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                            format!("DENIED errno={errno}")
+                        }
                     } else if let Some(msg) = cmd.strip_prefix("stderr ") {
                         eprintln!("{}", msg.trim());
                         "OK logged".to_string()
