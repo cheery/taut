@@ -47,10 +47,10 @@ Every principle below is tracked honestly against **what is verified today** and
 *Programs should reopen in the exact state they were left in at shutdown.*
 
 - **Verified today**:
+  - **Canvas Session Checkpointing & Resume** (`src/session.rs`, `--session <file>`, `taut session`, `taut checkpoint`, `taut_session`, `taut_checkpoint`): atomically persists live Canvas runtime state (`pinned` roots, `wip_limit`, `snapshot.<node>` refs) in a plain UTF-8 card on clean shutdown and automatically restores it on restart.
+  - **Graceful `QUIESCE` Protocol**: supervisor sends `QUIESCE <reason>` over `TAUT_CTRL_FD` before `SIGTERM`, waiting for `QUIESCE_ACK` so Taut-native components deterministically flush in-memory state to `TAUT_STATE_DIR` and exit cleanly (`status: 0`).
   - Local-Stateful components persist durable state in `TAUT_STATE_DIR` and re-attach across cold restarts; hysteresis freeze/thaw preserves full live RAM state across short idle gaps.
 - **Open goals**:
-  - **Canvas Session Checkpointing**: Persist live Canvas runtime state (`pinned` roots, `wip_limit`, active snapshot refs) on clean shutdown and restore it automatically on restart.
-  - **Graceful `QUIESCE` Protocol**: Send a `QUIESCE` card over `TAUT_CTRL_FD` before `SIGTERM` so Taut-native components flush in-memory state deterministically before exit.
   - Evaluate optional CRIU checkpoint/restore later for unmodified RAM-stateful processes.
 
 ## 6. Hard to Attack

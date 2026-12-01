@@ -141,3 +141,12 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - **No journal-error spam loop**: Eliminated silent `let _ =` drops on journal flush, control socket send/recv, `chmod 0600`, and controller thaw/cleanup paths; persistent `journal.flush` failures record a single deduplicated `SupervisorError` + `journal_error:` in `STATUS` instead of looping every `poll()` tick.
   - **Non-Andon faults stay loud**: Unexpected non-zero exits with `andon_on_crash: false` still populate `node.last_error`, `FAULTS`, and `STATUS` (`faults: N`, `last_fault: ...`) alongside decoded `exit_code`/`signal`.
 - **Test suite**: 35/35 passing (16 unit + 19 real-process integration tests including [`tests/p3_1_zero_silent_errors.rs`](tests/p3_1_zero_silent_errors.rs)), 0 external crates, 0 compiler warnings.
+
+## 2026-12-01 — Session 2 (cont.): P3.2 Verified (Canvas Session Resume & `QUIESCE` Protocol)
+
+- **What we built**: Plain-text atomic [`SessionState`](src/session.rs) (`version: 1`, `wip_limit`, `pinned`, `snapshot.<node>`) wired into `taut daemon --session <file>`, `SESSION`/`CHECKPOINT` commands (CLI + `taut_mcp`), and two-phase `QUIESCE <reason>` -> `QUIESCE_ACK` -> `SIGTERM` graceful teardown (`ControlEvent::Quiesce` in [`src/client.rs`](src/client.rs), `NodeState::Quiescing` in [`src/supervisor.rs`](src/supervisor.rs), `demo_node buffered-service`).
+- **Key Poka-Yoke invariants & latent bug caught**:
+  - **Backward-compatible `TautClient::accept()`**: Existing services calling `accept()` automatically reply `QUIESCE_ACK` and return `Ok(None)` so they exit cleanly without code changes, while components wanting custom RAM flush use `next_event()` + `ack_quiesce()`.
+  - **`Drop` double-shutdown guard**: `Supervisor::shutdown_all()` captures live `pinned` roots *before* clearing pins for teardown and sets `shutdown_saved_session = true` so `Drop::drop` calling `shutdown_all()` a second time never clobbers the saved session with `pinned: none`.
+  - **Latent `reap_node` bug caught by `spike7_kanban_wip`**: Reaping a superseded stopping/quiescing instance (`was_stopping == true`) while a node had just been freshly re-pinned previously cleared `node.pinned = false` unconditionally. Guarding unpin with `if !was_stopping` preserves fresh pins while still preventing crash-restart loops.
+- **Test suite**: 37/37 passing (17 unit + 20 real-process integration tests including [`tests/p3_2_session_resume_quiesce.rs`](tests/p3_2_session_resume_quiesce.rs)), 0 external crates, 0 compiler warnings.

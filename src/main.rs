@@ -31,7 +31,7 @@ fn main() -> io::Result<()> {
             let canvas_path = require_arg(
                 &args,
                 2,
-                "taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--max-pinned <n>]",
+                "taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>] [--max-pinned <n>]",
             )?;
             let sock_path = parse_flag(&args[3..], "--sock")
                 .map(PathBuf::from)
@@ -39,6 +39,7 @@ fn main() -> io::Result<()> {
             let cgroup_arg = parse_flag(&args[3..], "--cgroup-root").map(PathBuf::from);
             let log_arg = parse_flag(&args[3..], "--log").map(PathBuf::from);
             let snap_arg = parse_flag(&args[3..], "--snapshots").map(PathBuf::from);
+            let session_arg = parse_flag(&args[3..], "--session").map(PathBuf::from);
             let max_pinned = parse_flag(&args[3..], "--max-pinned")
                 .map(|v| {
                     v.parse::<usize>().map_err(|_| {
@@ -54,12 +55,14 @@ fn main() -> io::Result<()> {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             }
             with_backend(cgroup_arg, |controller| {
-                run_daemon(canvas, controller, sock_path, log_arg, snap_arg)
+                run_daemon(canvas, controller, sock_path, log_arg, snap_arg, session_arg)
             })
         }
         Some("status") => run_simple_cmd(&args[2..], "STATUS"),
         Some("graph") => run_simple_cmd(&args[2..], "GRAPH"),
         Some("faults") => run_simple_cmd(&args[2..], "FAULTS"),
+        Some("session") => run_simple_cmd(&args[2..], "SESSION"),
+        Some("checkpoint") => run_simple_cmd(&args[2..], "CHECKPOINT"),
         Some("logs") => {
             let node = require_arg(&args, 2, "taut logs <node> [--sock <path>]")?;
             run_simple_cmd(&args[3..], &format!("LOGS {node}"))
@@ -202,8 +205,8 @@ fn print_usage() {
     eprintln!("Taut — Rootless Pull-Based Canvas Supervisor");
     eprintln!("Usage:");
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
-    eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
-    eprintln!("  taut status | graph | faults | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
+    eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>]");
+    eprintln!("  taut status | graph | faults | session | checkpoint | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
     eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
@@ -371,6 +374,7 @@ fn run_daemon<C: ProcessController>(
     sock_path: PathBuf,
     log_path: Option<PathBuf>,
     snap_root: Option<PathBuf>,
+    session_path: Option<PathBuf>,
 ) -> io::Result<()> {
     linux::install_shutdown_handlers();
 
@@ -383,6 +387,21 @@ fn run_daemon<C: ProcessController>(
     if let Some(ref s) = snap_root {
         sup.attach_snapshots(s)?;
         eprintln!("[taut] snapshot store: {}", s.display());
+    }
+    if let Some(ref sp) = session_path {
+        match sup.attach_session(sp)? {
+            Some(restored) => {
+                eprintln!(
+                    "[taut] session resumed: {} (pinned={:?}, wip_limit={:?})",
+                    sp.display(),
+                    restored.pinned,
+                    restored.wip_limit
+                );
+            }
+            None => {
+                eprintln!("[taut] session file: {} (new session)", sp.display());
+            }
+        }
     }
     eprintln!("[taut] control socket: {}", sock_path.display());
     sup.reconcile_all()?;

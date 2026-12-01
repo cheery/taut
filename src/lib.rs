@@ -7,5 +7,6 @@ pub mod journal;
 pub mod json;
 pub mod landlock;
 pub mod linux;
+pub mod session;
 pub mod snapshot;
 pub mod supervisor;

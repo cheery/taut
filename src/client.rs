@@ -4,9 +4,10 @@
 //! via the `TAUT_CTRL_FD` environment variable.
 //!
 //! Protocol cards (framed by `SOCK_SEQPACKET`):
-//! - Component -> Supervisor: `PULL <target>`
+//! - Component -> Supervisor: `PULL <target>` | `ANDON <reason>` | `QUIESCE_ACK`
 //! - Supervisor -> Component: `GRANT <target>` + `[data_fd, lease_fd]`
 //! - Supervisor -> Component: `ACCEPT <caller>` + `[data_fd]`
+//! - Supervisor -> Component: `QUIESCE <reason>`
 //! - Supervisor -> Component: `ERR <reason>`
 
 use std::io;
@@ -48,6 +49,15 @@ impl CapabilityHandle {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         }
     }
+}
+
+/// Incoming supervisor control event delivered over `TAUT_CTRL_FD`.
+pub enum ControlEvent {
+    /// A peer pulled this component; communicate directly over `data_fd`.
+    Accept { caller: String, data_fd: OwnedFd },
+    /// Supervisor is requesting a deterministic graceful flush before shutdown (`SIGTERM`).
+    /// Component should flush in-memory state to `TAUT_STATE_DIR`, call `ack_quiesce()`, and exit.
+    Quiesce { reason: String },
 }
 
 pub struct TautClient {
@@ -129,25 +139,51 @@ impl TautClient {
         Ok(())
     }
 
-    /// Block waiting for the supervisor to deliver an incoming peer connection (`ACCEPT <caller>`).
+    /// Acknowledge a supervisor `QUIESCE` request after flushing in-memory state cleanly.
+    pub fn ack_quiesce(&self) -> io::Result<()> {
+        linux::send_text(self.ctrl_fd.as_raw_fd(), "QUIESCE_ACK")
+    }
+
+    /// Block waiting for the next supervisor control event (`ACCEPT` or `QUIESCE`).
     /// Returns `Ok(None)` when the supervisor closes the control socket.
-    pub fn accept(&self) -> io::Result<Option<(String, OwnedFd)>> {
+    pub fn next_event(&self) -> io::Result<Option<ControlEvent>> {
         let Some((bytes, mut fds)) = linux::recv_packet_with_fds(self.ctrl_fd.as_raw_fd())? else {
             return Ok(None);
         };
         let msg = String::from_utf8_lossy(&bytes);
-        let caller = msg
-            .strip_prefix("ACCEPT ")
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("expected ACCEPT card, got '{msg}'"),
-                )
-            })?
-            .to_string();
-        let data_fd = fds.pop().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "ACCEPT missing data fd")
-        })?;
-        Ok(Some((caller, data_fd)))
+        if let Some(caller) = msg.strip_prefix("ACCEPT ") {
+            let data_fd = fds.pop().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "ACCEPT missing data fd")
+            })?;
+            return Ok(Some(ControlEvent::Accept {
+                caller: caller.to_string(),
+                data_fd,
+            }));
+        }
+        if msg == "QUIESCE" || msg.starts_with("QUIESCE ") {
+            let reason = msg
+                .strip_prefix("QUIESCE")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            return Ok(Some(ControlEvent::Quiesce { reason }));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected ACCEPT or QUIESCE card, got '{msg}'"),
+        ))
+    }
+
+    /// Block waiting for the supervisor to deliver an incoming peer connection (`ACCEPT <caller>`).
+    /// Automatically acknowledges `QUIESCE` and returns `Ok(None)` so components exit cleanly.
+    pub fn accept(&self) -> io::Result<Option<(String, OwnedFd)>> {
+        match self.next_event()? {
+            None => Ok(None),
+            Some(ControlEvent::Accept { caller, data_fd }) => Ok(Some((caller, data_fd))),
+            Some(ControlEvent::Quiesce { .. }) => {
+                let _ = self.ack_quiesce();
+                Ok(None)
+            }
+        }
     }
 }

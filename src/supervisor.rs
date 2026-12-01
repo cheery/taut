@@ -23,8 +23,11 @@ use crate::freezer::ProcessController;
 use crate::journal::Journal;
 use crate::landlock::{self, LandlockPolicy};
 use crate::linux::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd};
+use crate::session::SessionState;
 use crate::snapshot::{SnapshotMeta, SnapshotStore};
 
+const QUIESCE_TIMEOUT: Duration = Duration::from_millis(250);
+const QUIESCE_ACK_EXIT_GRACE: Duration = Duration::from_millis(50);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_STDERR_LINES: usize = 32;
 const MAX_STDERR_LINE_BYTES: usize = 512;
@@ -37,6 +40,7 @@ pub enum NodeState {
     Stopped,
     Running { pid: u32 },
     Frozen { pid: u32, freeze_until: Instant },
+    Quiescing { pid: u32, term_at: Instant },
     Stopping { pid: u32, kill_at: Instant },
 }
 
@@ -46,6 +50,7 @@ impl NodeState {
             NodeState::Stopped => None,
             NodeState::Running { pid }
             | NodeState::Frozen { pid, .. }
+            | NodeState::Quiescing { pid, .. }
             | NodeState::Stopping { pid, .. } => Some(pid),
         }
     }
@@ -60,11 +65,15 @@ pub enum SupervisorEvent {
     LeaseReleased { from: String, to: String, lease_id: u64 },
     Frozen { node: String, pid: u32 },
     Thawed { node: String, pid: u32 },
+    Quiescing { node: String, pid: u32, reason: String },
+    Quiesced { node: String, pid: u32 },
     Stopping { node: String, pid: u32 },
     Killed { node: String, pid: u32 },
     Exited { node: String, pid: u32, status: i32 },
     SnapshotCreated { node: String, snap_id: String, label: String },
     StateRestored { node: String, snap_id: String },
+    SessionSaved { path: PathBuf, pinned_nodes: Vec<String> },
+    SessionRestored { path: PathBuf, pinned_nodes: Vec<String>, wip_limit: Option<usize> },
     TxStarted { node: String, tx_id: u64, base_snap: String },
     TxCommitted { node: String, tx_id: u64, commit_snap: String },
     TxRolledBack { node: String, tx_id: u64, restored_snap: String },
@@ -270,6 +279,9 @@ pub struct Supervisor<C: ProcessController> {
     control: Option<ControlServer>,
     journal: Option<Journal>,
     snapshots: Option<SnapshotStore>,
+    session_path: Option<PathBuf>,
+    last_snapshots: BTreeMap<String, String>,
+    shutdown_saved_session: bool,
     active_txs: BTreeMap<u64, ActiveGroupTx>,
     andon: Option<AndonState>,
     wip_limit: Option<usize>,
@@ -311,6 +323,9 @@ impl<C: ProcessController> Supervisor<C> {
             control: None,
             journal: None,
             snapshots: None,
+            session_path: None,
+            last_snapshots: BTreeMap::new(),
+            shutdown_saved_session: false,
             active_txs: BTreeMap::new(),
             andon: None,
             wip_limit,
@@ -525,7 +540,7 @@ impl<C: ProcessController> Supervisor<C> {
                     let cd = self.nodes[idx].spec.cooldown;
                     if cd.is_zero() {
                         self.controller.thaw(&name, pid)?;
-                        self.start_stopping(idx, pid)?;
+                        self.start_stopping(idx, pid, "idle")?;
                     } else {
                         self.nodes[idx].state = NodeState::Frozen {
                             pid,
@@ -603,6 +618,111 @@ impl<C: ProcessController> Supervisor<C> {
         Ok(())
     }
 
+    /// Attach a Canvas session checkpoint file and immediately restore live runtime state
+    /// (`pinned` roots, `wip_limit`, `last_snapshots`) if a previous checkpoint exists on disk.
+    pub fn attach_session(&mut self, path: impl Into<PathBuf>) -> io::Result<Option<SessionState>> {
+        let path = path.into();
+        self.session_path = Some(path.clone());
+        self.shutdown_saved_session = false;
+
+        let Some(state) = SessionState::load_if_exists(&path)? else {
+            return Ok(None);
+        };
+
+        let restored_pinned: Vec<String> = state
+            .pinned
+            .iter()
+            .filter(|name| self.index.contains_key(*name))
+            .cloned()
+            .collect();
+
+        if let Some(limit) = state.wip_limit
+            && restored_pinned.len() > limit
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "session checkpoint pinned count ({}) exceeds wip_limit ({limit})",
+                    restored_pinned.len()
+                ),
+            ));
+        }
+
+        self.wip_limit = state.wip_limit;
+        for node in &mut self.nodes {
+            node.pinned = restored_pinned.iter().any(|n| n == &node.spec.name);
+        }
+        self.last_snapshots.clear();
+        for (node, snap_id) in &state.snapshots {
+            if self.index.contains_key(node) {
+                self.last_snapshots.insert(node.clone(), snap_id.clone());
+            }
+        }
+
+        self.events.push(SupervisorEvent::SessionRestored {
+            path,
+            pinned_nodes: restored_pinned,
+            wip_limit: self.wip_limit,
+        });
+        self.broadcast_control_events();
+        Ok(Some(state))
+    }
+
+    /// Capture the current live Canvas runtime state (`wip_limit`, `pinned` roots, `last_snapshots`).
+    pub fn capture_session_state(&self) -> SessionState {
+        let pinned: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|n| n.pinned)
+            .map(|n| n.spec.name.clone())
+            .collect();
+        SessionState::new(self.wip_limit, pinned, self.last_snapshots.clone())
+    }
+
+    /// Atomically persist the current live Canvas session state to the configured `--session` file.
+    pub fn save_session(&mut self) -> io::Result<SessionState> {
+        let Some(path) = self.session_path.clone() else {
+            return Err(io::Error::other(
+                "session file not configured (pass --session <file>)",
+            ));
+        };
+        let state = self.capture_session_state();
+        state.save_atomic(&path)?;
+        self.events.push(SupervisorEvent::SessionSaved {
+            path,
+            pinned_nodes: state.pinned.clone(),
+        });
+        self.broadcast_control_events();
+        Ok(state)
+    }
+
+    pub fn format_session_card(&self) -> String {
+        let state = self.capture_session_state();
+        let path_str = self
+            .session_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let wip = match state.wip_limit {
+            Some(n) => n.to_string(),
+            None => "unlimited".to_string(),
+        };
+        let pinned = if state.pinned.is_empty() {
+            "none".to_string()
+        } else {
+            state.pinned.join(", ")
+        };
+        let mut lines = vec![
+            format!("session_path: {path_str}"),
+            format!("wip_limit: {wip}"),
+            format!("pinned: {pinned}"),
+        ];
+        for (node, snap_id) in &state.snapshots {
+            lines.push(format!("snapshot.{node}: {snap_id}"));
+        }
+        lines.join("\n")
+    }
+
     /// Create a freeze-consistent snapshot of a Local-Stateful node's explicit `state_dir`.
     pub fn create_snapshot(&mut self, node: &str, label: &str) -> io::Result<SnapshotMeta> {
         let idx = self.lookup(node)?;
@@ -642,6 +762,8 @@ impl<C: ProcessController> Supervisor<C> {
         }
 
         let meta = result?;
+        self.last_snapshots
+            .insert(node.to_string(), meta.id.clone());
         self.events.push(SupervisorEvent::SnapshotCreated {
             node: node.to_string(),
             snap_id: meta.id.clone(),
@@ -684,6 +806,8 @@ impl<C: ProcessController> Supervisor<C> {
             .unwrap()
             .restore(node, &state_dir, snap_id)?;
 
+        self.last_snapshots
+            .insert(node.to_string(), snap_id.to_string());
         self.events.push(SupervisorEvent::StateRestored {
             node: node.to_string(),
             snap_id: snap_id.to_string(),
@@ -923,6 +1047,7 @@ impl<C: ProcessController> Supervisor<C> {
         }
 
         for (name, snap_id) in &commit_snaps {
+            self.last_snapshots.insert(name.clone(), snap_id.clone());
             self.events.push(SupervisorEvent::SnapshotCreated {
                 node: name.clone(),
                 snap_id: snap_id.clone(),
@@ -988,6 +1113,8 @@ impl<C: ProcessController> Supervisor<C> {
                 self.active_txs.insert(tx_id, tx);
                 return Err(e);
             }
+            self.last_snapshots
+                .insert(name.clone(), base_snap.clone());
             self.events.push(SupervisorEvent::StateRestored {
                 node: name.clone(),
                 snap_id: base_snap.clone(),
@@ -1027,20 +1154,32 @@ impl<C: ProcessController> Supervisor<C> {
         match self.nodes[idx].state {
             NodeState::Stopped => return Ok(()),
             NodeState::Running { pid } => {
-                self.start_stopping(idx, pid)?;
+                self.start_stopping(idx, pid, "restore")?;
             }
             NodeState::Frozen { pid, .. } => {
                 let name = self.nodes[idx].spec.name.clone();
                 if let Err(e) = self.controller.thaw(&name, pid) {
                     self.record_supervisor_io_error(&format!("stop.thaw({name})"), &e);
                 }
-                self.start_stopping(idx, pid)?;
+                self.start_stopping(idx, pid, "restore")?;
             }
-            NodeState::Stopping { .. } => {}
+            NodeState::Quiescing { .. } | NodeState::Stopping { .. } => {}
         }
 
-        let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT + Duration::from_millis(200);
+        let deadline =
+            Instant::now() + QUIESCE_TIMEOUT + GRACEFUL_STOP_TIMEOUT + Duration::from_millis(200);
         while !matches!(self.nodes[idx].state, NodeState::Stopped) && Instant::now() < deadline {
+            if let Some(ctrl_raw) = self.nodes[idx].ctrl_fd.as_ref().map(|f| f.as_raw_fd()) {
+                let mut pfd = [PollFd {
+                    fd: ctrl_raw,
+                    events: POLLIN,
+                    revents: 0,
+                }];
+                if linux::poll_fds(&mut pfd, 0).unwrap_or(0) > 0 && pfd[0].revents != 0 {
+                    self.handle_control_message(idx)?;
+                }
+            }
+            self.process_timers(Instant::now())?;
             if self.reap_node(idx)? {
                 return Ok(());
             }
@@ -1233,6 +1372,7 @@ impl<C: ProcessController> Supervisor<C> {
                 NodeState::Stopped => ("stopped", None),
                 NodeState::Running { pid } => ("running", Some(pid)),
                 NodeState::Frozen { pid, .. } => ("frozen", Some(pid)),
+                NodeState::Quiescing { pid, .. } => ("quiescing", Some(pid)),
                 NodeState::Stopping { pid, .. } => ("stopping", Some(pid)),
             };
             let mut lines = vec![
@@ -1261,6 +1401,9 @@ impl<C: ProcessController> Supervisor<C> {
             }
             if let Some((tx_id, base_snap)) = self.node_active_tx(&node.spec.name) {
                 lines.push(format!("tx: {tx_id} (base={base_snap})"));
+            }
+            if let Some(snap_id) = self.last_snapshots.get(&node.spec.name) {
+                lines.push(format!("last_snapshot: {snap_id}"));
             }
             if !node.stderr_buf.is_empty() {
                 lines.push(format!("stderr_lines: {}", node.stderr_buf.len()));
@@ -1891,6 +2034,13 @@ impl<C: ProcessController> Supervisor<C> {
             self.format_graph_cards()
         } else if cmd == "FAULTS" {
             self.format_faults_cards()
+        } else if cmd == "SESSION" {
+            self.format_session_card()
+        } else if cmd == "CHECKPOINT" {
+            match self.save_session() {
+                Ok(_) => format!("OK checkpoint saved\n{}", self.format_session_card()),
+                Err(e) => format!("ERR {e}"),
+            }
         } else if let Some(node) = cmd.strip_prefix("LOGS ") {
             let node = node.trim();
             if let Some(&idx) = self.index.get(node) {
@@ -2072,8 +2222,17 @@ impl<C: ProcessController> Supervisor<C> {
         Ok(())
     }
 
-    /// Gracefully stop and reap all remaining processes (useful for clean shutdown / Drop).
+    /// Gracefully quiesce, stop, and reap all remaining processes, then persist live Canvas
+    /// session state (if `--session` is configured) once all components have flushed cleanly.
     pub fn shutdown_all(&mut self) -> io::Result<()> {
+        // Capture live pinned roots, wip_limit, and snapshot refs BEFORE clearing pins for teardown.
+        // Guard against Drop calling shutdown_all() a second time after pins were already cleared!
+        let session_to_save = if !self.shutdown_saved_session && self.session_path.is_some() {
+            Some(self.capture_session_state())
+        } else {
+            None
+        };
+
         for node in &mut self.nodes {
             node.pinned = false;
             node.inbound_leases.clear();
@@ -2081,19 +2240,20 @@ impl<C: ProcessController> Supervisor<C> {
         for idx in 0..self.nodes.len() {
             match self.nodes[idx].state {
                 NodeState::Running { pid } => {
-                    self.start_stopping(idx, pid)?;
+                    self.start_stopping(idx, pid, "shutdown")?;
                 }
                 NodeState::Frozen { pid, .. } => {
                     let name = self.nodes[idx].spec.name.clone();
                     if let Err(e) = self.controller.thaw(&name, pid) {
                         self.record_supervisor_io_error(&format!("shutdown.thaw({name})"), &e);
                     }
-                    self.start_stopping(idx, pid)?;
+                    self.start_stopping(idx, pid, "shutdown")?;
                 }
-                NodeState::Stopping { .. } | NodeState::Stopped => {}
+                NodeState::Quiescing { .. } | NodeState::Stopping { .. } | NodeState::Stopped => {}
             }
         }
-        let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT + Duration::from_millis(500);
+        let deadline =
+            Instant::now() + QUIESCE_TIMEOUT + GRACEFUL_STOP_TIMEOUT + Duration::from_millis(500);
         while self.is_any_active() && Instant::now() < deadline {
             self.step(Duration::from_millis(20))?;
         }
@@ -2111,6 +2271,25 @@ impl<C: ProcessController> Supervisor<C> {
                 }
             }
         }
+
+        if let Some(mut state) = session_to_save
+            && let Some(ref path) = self.session_path.clone()
+        {
+            state.snapshots = self.last_snapshots.clone();
+            match state.save_atomic(path) {
+                Ok(()) => {
+                    self.shutdown_saved_session = true;
+                    self.events.push(SupervisorEvent::SessionSaved {
+                        path: path.clone(),
+                        pinned_nodes: state.pinned,
+                    });
+                }
+                Err(e) => {
+                    self.record_supervisor_io_error("session.save", &e);
+                }
+            }
+        }
+
         self.broadcast_control_events();
         Ok(())
     }
@@ -2126,6 +2305,7 @@ impl<C: ProcessController> Supervisor<C> {
         for node in &self.nodes {
             let deadline = match node.state {
                 NodeState::Frozen { freeze_until, .. } => Some(freeze_until),
+                NodeState::Quiescing { term_at, .. } => Some(term_at),
                 NodeState::Stopping { kill_at, .. } => Some(kill_at),
                 _ => None,
             };
@@ -2145,11 +2325,15 @@ impl<C: ProcessController> Supervisor<C> {
                 NodeState::Frozen { pid, freeze_until } if now >= freeze_until => {
                     // While Andon is active, keep frozen nodes preserved for human inspection.
                     if self.andon.is_none() && !self.nodes[idx].has_demand() {
-                        // Thaw before SIGTERM so the process can actually handle graceful shutdown.
+                        // Thaw before QUIESCE/SIGTERM so the process can flush state cleanly.
                         let name = self.nodes[idx].spec.name.clone();
                         self.controller.thaw(&name, pid)?;
-                        self.start_stopping(idx, pid)?;
+                        self.start_stopping(idx, pid, "idle")?;
                     }
+                }
+                NodeState::Quiescing { pid, term_at } if now >= term_at => {
+                    // Quiesce window expired (or ack grace elapsed) -> escalate to SIGTERM.
+                    self.start_terminating(idx, pid)?;
                 }
                 NodeState::Stopping { pid, kill_at } if now >= kill_at => {
                     let name = self.nodes[idx].spec.name.clone();
@@ -2186,7 +2370,7 @@ impl<C: ProcessController> Supervisor<C> {
                 self.nodes[idx].state = NodeState::Running { pid };
                 self.events.push(SupervisorEvent::Thawed { node: name, pid });
             }
-            (true, NodeState::Stopping { pid, .. }) => {
+            (true, NodeState::Quiescing { pid, .. } | NodeState::Stopping { pid, .. }) => {
                 // Force-finish stopping old instance, reap it, then spawn fresh.
                 let name = self.nodes[idx].spec.name.clone();
                 if let Err(e) = self.controller.kill(&name, pid)
@@ -2218,7 +2402,7 @@ impl<C: ProcessController> Supervisor<C> {
                     };
                     self.events.push(SupervisorEvent::Frozen { node: name, pid });
                 } else {
-                    self.start_stopping(idx, pid)?;
+                    self.start_stopping(idx, pid, "idle")?;
                 }
             }
             _ => {}
@@ -2315,11 +2499,36 @@ impl<C: ProcessController> Supervisor<C> {
         Ok(())
     }
 
-    fn start_stopping(&mut self, idx: usize, pid: u32) -> io::Result<()> {
+    /// Initiate two-phase graceful shutdown: send `QUIESCE <reason>` over `TAUT_CTRL_FD`
+    /// first so Taut-native components deterministically flush in-memory state before `SIGTERM`.
+    fn start_stopping(&mut self, idx: usize, pid: u32, reason: &str) -> io::Result<()> {
+        let name = self.nodes[idx].spec.name.clone();
+        if let Some(ctrl_raw) = self.nodes[idx].ctrl_fd.as_ref().map(|f| f.as_raw_fd())
+            && linux::send_text(ctrl_raw, &format!("QUIESCE {reason}")).is_ok()
+        {
+            self.nodes[idx].state = NodeState::Quiescing {
+                pid,
+                term_at: Instant::now() + QUIESCE_TIMEOUT,
+            };
+            self.events.push(SupervisorEvent::Quiescing {
+                node: name,
+                pid,
+                reason: reason.to_string(),
+            });
+            return Ok(());
+        }
+        self.start_terminating(idx, pid)
+    }
+
+    fn start_terminating(&mut self, idx: usize, pid: u32) -> io::Result<()> {
         let name = self.nodes[idx].spec.name.clone();
         // Close control socket to signal EOF cleanly as well.
         self.nodes[idx].ctrl_fd = None;
-        self.controller.terminate(&name, pid)?;
+        if let Err(e) = self.controller.terminate(&name, pid)
+            && !is_benign_process_gone(&e)
+        {
+            return Err(e);
+        }
         self.nodes[idx].state = NodeState::Stopping {
             pid,
             kill_at: Instant::now() + GRACEFUL_STOP_TIMEOUT,
@@ -2343,12 +2552,33 @@ impl<C: ProcessController> Supervisor<C> {
             Ok(None) => {
                 // Peer closed its control socket cleanly.
                 self.nodes[from_idx].ctrl_fd = None;
+                if let NodeState::Quiescing { pid, .. } = self.nodes[from_idx].state {
+                    self.nodes[from_idx].state = NodeState::Quiescing {
+                        pid,
+                        term_at: Instant::now() + QUIESCE_ACK_EXIT_GRACE,
+                    };
+                }
                 Ok(())
             }
             Ok(Some((bytes, _fds))) => {
                 let text = String::from_utf8_lossy(&bytes);
                 let trimmed = text.trim();
-                if let Some(target_name) = trimmed.strip_prefix("PULL ") {
+                if trimmed == "QUIESCE_ACK" {
+                    if let NodeState::Quiescing { pid, .. } = self.nodes[from_idx].state {
+                        self.nodes[from_idx].ctrl_fd = None;
+                        self.events.push(SupervisorEvent::Quiesced {
+                            node: from_name,
+                            pid,
+                        });
+                        // Give the component a brief grace window to return from main() cleanly
+                        // with exit_code=0 before escalating to SIGTERM.
+                        self.nodes[from_idx].state = NodeState::Quiescing {
+                            pid,
+                            term_at: Instant::now() + QUIESCE_ACK_EXIT_GRACE,
+                        };
+                    }
+                    Ok(())
+                } else if let Some(target_name) = trimmed.strip_prefix("PULL ") {
                     let target_name = target_name.trim();
                     self.handle_pull_request(from_idx, target_name)
                 } else if let Some(reason) = trimmed.strip_prefix("ANDON ") {
@@ -2730,7 +2960,10 @@ impl<C: ProcessController> Supervisor<C> {
         let Some(pid) = self.nodes[idx].state.pid() else {
             return Ok(true);
         };
-        let was_stopping = matches!(self.nodes[idx].state, NodeState::Stopping { .. });
+        let was_stopping = matches!(
+            self.nodes[idx].state,
+            NodeState::Stopping { .. } | NodeState::Quiescing { .. }
+        );
         match linux::try_reap(pid) {
             Ok(Some(status)) => {
                 // Drain any final stderr bytes written immediately before exit!
@@ -2749,8 +2982,11 @@ impl<C: ProcessController> Supervisor<C> {
                 self.nodes[idx].pidfd = None;
                 self.nodes[idx].state = NodeState::Stopped;
                 self.nodes[idx].andon_frozen = false;
-                // Unpin on unexpected crash so we don't spin-loop restarting (Andon principle).
-                self.nodes[idx].pinned = false;
+                // Unpin on unexpected exit/crash so we don't spin-loop restarting (Andon principle),
+                // but preserve a fresh `pinned = true` if we were reaping a superseded stopping instance.
+                if !was_stopping {
+                    self.nodes[idx].pinned = false;
+                }
                 if let Err(e) = self.controller.cleanup(&name)
                     && e.kind() != io::ErrorKind::NotFound
                 {

@@ -23,7 +23,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
 use taut::card::Card;
-use taut::client::TautClient;
+use taut::client::{ControlEvent, TautClient};
 use taut::linux::{self, POLLERR, POLLHUP, POLLIN, PollFd};
 
 fn main() -> io::Result<()> {
@@ -38,6 +38,7 @@ fn main() -> io::Result<()> {
     match args[1].as_str() {
         "service" => run_service(client),
         "stateful-service" => run_stateful_service(client),
+        "buffered-service" => run_buffered_service(client),
         "relay" => {
             if args.len() < 3 {
                 eprintln!("usage: demo_node relay <downstream_target>");
@@ -201,6 +202,77 @@ fn run_stateful_service(client: TautClient) -> io::Result<()> {
                             Ok(_) => "OK".to_string(),
                             Err(e) => format!("DENIED errno={}", e.raw_os_error().unwrap_or(-1)),
                         }
+                    } else {
+                        format!("ERR unknown command '{cmd}'")
+                    };
+                    let _ = linux::send_text(fd, &reply);
+                }
+            }
+        }
+        for i in closed.into_iter().rev() {
+            peers.swap_remove(i);
+        }
+    }
+    Ok(())
+}
+
+/// RAM-buffered Local-Stateful service that intentionally holds updates in memory and ONLY
+/// flushes `TAUT_STATE_DIR/buffer.txt` upon receiving a supervisor `QUIESCE` card.
+fn run_buffered_service(client: TautClient) -> io::Result<()> {
+    let state_dir = TautClient::state_dir()?;
+    let buf_path = state_dir.join("buffer.txt");
+
+    let mut value = fs::read_to_string(&buf_path)
+        .ok()
+        .and_then(|s| s.lines().next().map(str::to_string))
+        .unwrap_or_else(|| "empty".to_string());
+
+    let mut peers: Vec<OwnedFd> = Vec::new();
+    loop {
+        let mut pfds = Vec::with_capacity(1 + peers.len());
+        pfds.push(PollFd {
+            fd: client.ctrl_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        });
+        for p in &peers {
+            pfds.push(PollFd {
+                fd: p.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+        }
+
+        linux::poll_fds(&mut pfds, -1)?;
+
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+            match client.next_event()? {
+                None => break,
+                Some(ControlEvent::Accept { data_fd, .. }) => peers.push(data_fd),
+                Some(ControlEvent::Quiesce { reason }) => {
+                    fs::write(&buf_path, format!("{value}\nquiesce_reason={reason}\n"))?;
+                    client.ack_quiesce()?;
+                    break;
+                }
+            }
+        }
+
+        let mut closed = Vec::new();
+        for (i, pfd) in pfds[1..].iter().enumerate() {
+            if pfd.revents == 0 {
+                continue;
+            }
+            let fd = peers[i].as_raw_fd();
+            match linux::recv_packet_with_fds(fd)? {
+                None => closed.push(i),
+                Some((bytes, _)) => {
+                    let cmd = String::from_utf8_lossy(&bytes);
+                    let cmd = cmd.trim();
+                    let reply = if let Some(val) = cmd.strip_prefix("set ") {
+                        value = val.trim().to_string();
+                        format!("OK buffered={value}")
+                    } else if cmd == "get" {
+                        format!("OK value={value}")
                     } else {
                         format!("ERR unknown command '{cmd}'")
                     };

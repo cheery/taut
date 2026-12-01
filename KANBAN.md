@@ -12,13 +12,12 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — P3.1 verified! Ready to pull P3.2 next.)*
+*(Empty — P3.2 verified! Ready to pull P3.3 next.)*
 
 ---
 
 ## Ready (Next Pull — Phase 3 Candidates, aligned with [`docs/principles.md`](docs/principles.md))
 
-- [ ] **P3.2 — Canvas Session Resume & `QUIESCE` Protocol**: Persist live Canvas runtime state (`pinned` roots, `wip_limit`, snapshot refs) across daemon restarts and send a clean `QUIESCE` card before `SIGTERM` so components reopen exactly where they left off.
 - [ ] **P3.3 — Effortless Install Verification (`taut verify`)**: Disposable sandboxed dry-run install/launch + contract smoke test inside a temporary `state_dir`, Landlock domain, and cgroup budget with zero host residue.
 - [ ] **P3.4 — Security Hardening (Default-Deny `pulls`, SHA-256 Binary Pinning, seccomp-bpf)**: Tighten default manifest confinement and executable integrity checks.
 - [ ] **P3.5 — Automated Kaizen Replay (`taut replay`)**: Rewind to a logged snapshot from a Kaizen journal and deterministically re-run a failed step or Reactor wave.
@@ -26,6 +25,8 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 ---
 
 ## Done (Verified)
+
+- [x] **P3.2 — Canvas Session Resume & `QUIESCE` Protocol**: Added plain-text atomic [`SessionState`](src/session.rs) persistence (`--session <file>`, `SESSION`, `CHECKPOINT`, `taut session`, `taut checkpoint`, `taut_session`, `taut_checkpoint`) restoring live `pinned` roots, `wip_limit`, and `snapshot.<node>` refs across restarts, plus two-phase `QUIESCE <reason>` -> `QUIESCE_ACK` -> `SIGTERM` graceful flush protocol ([`ControlEvent::Quiesce`](src/client.rs), `NodeState::Quiescing`, `demo_node buffered-service`). Verified 37/37 tests including [`tests/p3_2_session_resume_quiesce.rs`](tests/p3_2_session_resume_quiesce.rs).
 
 - [x] **P3.1 — Zero Silent Errors (Node `stderr` Capture & Fault Surfacing)**: Added non-blocking per-node `stderr` pipe capture into bounded [`StderrRing`](src/supervisor.rs) (`32 lines × 512B`), structured [`FaultRecord`](src/supervisor.rs) tracking (`crash`, `oom`, `pull_rejected`, `wip_limit`, `spawn_error`, `reactor_error`, `io_error`), `STATUS`/`ANDON` fault & `stderr_tail` surfacing, `FAULTS`/`LOGS <node>` control/CLI/MCP commands (`taut faults`, `taut logs`, `taut_faults`, `taut_logs`), and eliminated silent journal/control/controller I/O drops (with deduplicated `SupervisorError` surfacing). Verified 35/35 tests including [`tests/p3_1_zero_silent_errors.rs`](tests/p3_1_zero_silent_errors.rs).
 

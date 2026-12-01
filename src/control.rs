@@ -65,6 +65,41 @@ pub fn format_event_card(seq: usize, ev: &SupervisorEvent) -> String {
         SupervisorEvent::Stopping { node, pid } => {
             format!("seq: {seq}\nevent: stopping\nnode: {node}\npid: {pid}")
         }
+        SupervisorEvent::Quiescing { node, pid, reason } => {
+            format!("seq: {seq}\nevent: quiescing\nnode: {node}\npid: {pid}\nreason: {reason}")
+        }
+        SupervisorEvent::Quiesced { node, pid } => {
+            format!("seq: {seq}\nevent: quiesced\nnode: {node}\npid: {pid}")
+        }
+        SupervisorEvent::SessionSaved { path, pinned_nodes } => {
+            let pinned = if pinned_nodes.is_empty() {
+                "none".to_string()
+            } else {
+                pinned_nodes.join(", ")
+            };
+            format!(
+                "seq: {seq}\nevent: session_saved\npath: {}\npinned: {pinned}",
+                path.display()
+            )
+        }
+        SupervisorEvent::SessionRestored {
+            path,
+            pinned_nodes,
+            wip_limit,
+        } => {
+            let pinned = if pinned_nodes.is_empty() {
+                "none".to_string()
+            } else {
+                pinned_nodes.join(", ")
+            };
+            let wip = wip_limit
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unlimited".to_string());
+            format!(
+                "seq: {seq}\nevent: session_restored\npath: {}\npinned: {pinned}\nwip_limit: {wip}",
+                path.display()
+            )
+        }
         SupervisorEvent::Killed { node, pid } => {
             format!("seq: {seq}\nevent: killed\nnode: {node}\npid: {pid}")
         }
