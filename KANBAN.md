@@ -12,18 +12,19 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — P2.4 verified; ready to pull P2.5 Lingua Franca Reactor Ports & Logical Time.)*
+*(Empty — Phase 1 & Phase 2 complete! All 32/32 tests green.)*
 
 ---
 
-## Ready (Next Pull — Phase 2+)
+## Ready (Next Pull — Phase 3 Candidates)
 
-- [ ] **P2.5 — Lingua Franca Reactor Ports & Logical Time (Track C)**: Explicit `in:`/`out:` ports on Canvas cards, superdense logical tags `(t, m)` in `SOCK_SEQPACKET` headers, and deterministic diamond-graph coordination & replay.
+- [ ] **Phase 3 Scoping (ADR 0004)**: Decide next frontier based on real daily usage — e.g. (a) Kaizen automated replay command (`taut replay <journal> --from <seq>`) re-executing logged steps/waves from a snapshot, (b) spatial/TUI Canvas visualizer (`taut top`), or (c) immutable content-addressed tool bundles (Nix / OCI).
 
 ---
 
 ## Done (Verified)
 
+- [x] **P2.5 — Lingua Franca Reactor Ports & Logical Time (Track C)**: Added canonical [`Card`](src/card.rs) + superdense `LogicalTag (t, m)`, declarative `in:`/`out:` ports & `wire:` connections (`after <dt>` delayed feedback + static zero-delay causality cycle rejection), level-synchronized parallel multi-process Reactor coordinator (`REACT` / `taut react` / `taut_react`), and 4-process diamond demo ([`examples/diamond.canvas`](examples/diamond.canvas)). Verified 32/32 tests including [`tests/p2_5_reactor_diamond.rs`](tests/p2_5_reactor_diamond.rs).
 - [x] **P2.4 — Multi-Node Atomic Transactions (Subgraph TX)**: Replaced single-node tx map with coordinated `ActiveGroupTx` (`tx_begin_group`, `tx_begin_subgraph`, `tx_commit_group`, `tx_rollback_group`) using simultaneous cross-node freeze cuts, disjointness WIP=1 guards, and shared `tx_id` journaling across CLI + `taut_mcp`. Verified 29/29 tests including [`tests/p2_4_multi_node_tx.rs`](tests/p2_4_multi_node_tx.rs).
 - [x] **P2.3 — Real-World AI / Tool Bridge (`taut_mcp`)**: Added zero-dep RFC 8259 JSON parser/serializer ([`src/json.rs`](src/json.rs)) and spec-compliant MCP stdio JSON-RPC 2.0 server ([`src/bin/taut_mcp.rs`](src/bin/taut_mcp.rs)) exposing 16 Lean tools (`taut_step` atomic Poka-Yoke auto-commit/auto-rollback, `taut_call`, `taut_status`, `taut_graph`, `taut_pin`/`unpin`, `taut_tx_*`, `taut_snapshot`/`restore`, `taut_andon`/`andon_pull`, `taut_events`) with human-only `andon-clear`. Verified 28/28 tests including [`tests/p2_3_mcp_bridge.rs`](tests/p2_3_mcp_bridge.rs).
 - [x] **P2.2 — `taut-shim` Adapter Component & External `taut call`**: Added zero-blocking external capability `PULL` (`SCM_RIGHTS` over control socket), `taut call <node> <card>` CLI, `/dev/null` Landlock baseline for subprocess spawning, and reusable [`src/bin/taut_shim.rs`](src/bin/taut_shim.rs) (`exec` structured command runner + `daemon` TCP-readiness wrapper). Verified 26/26 tests including [`tests/p2_2_taut_shim.rs`](tests/p2_2_taut_shim.rs).

@@ -22,6 +22,7 @@ use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
+use taut::card::Card;
 use taut::client::TautClient;
 use taut::linux::{self, POLLERR, POLLHUP, POLLIN, PollFd};
 
@@ -87,6 +88,10 @@ fn main() -> io::Result<()> {
             }
             std::hint::black_box(&blocks);
             Ok(())
+        }
+        "reactor" => {
+            let role = args.get(2).map(String::as_str).unwrap_or("pass");
+            run_reactor(client, role)
         }
         other => {
             eprintln!("unknown mode '{other}'");
@@ -344,5 +349,66 @@ fn run_probe_client(
         fs::write(out_file, lines.join("\n") + "\n")?;
     }
     drop(handle);
+    Ok(())
+}
+
+/// Deterministic Lingua Franca Reactor component handling `op: react` cards over `SOCK_SEQPACKET`.
+fn run_reactor(client: TautClient, role: &str) -> io::Result<()> {
+    while let Some((_caller, data_fd)) = client.accept()? {
+        if let Some((bytes, _)) = linux::recv_packet_with_fds(data_fd.as_raw_fd())? {
+            let req = Card::parse(&String::from_utf8_lossy(&bytes));
+            let tag = req.header("tag").unwrap_or("0,0").to_string();
+
+            let reply = match role {
+                "pass" => {
+                    let x = req.header("in.x").or_else(|| req.header("in.in")).unwrap_or("0");
+                    Card::new()
+                        .with_header("tag", tag)
+                        .with_header("out.out", x)
+                }
+                "mul2-slow" => {
+                    // Deliberately slow branch (80ms) to prove zero-glitch diamond synchronization!
+                    std::thread::sleep(Duration::from_millis(80));
+                    let v: i64 = req
+                        .header("in.in")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    Card::new()
+                        .with_header("tag", tag)
+                        .with_header("out.out", (v * 2).to_string())
+                }
+                "add5" => {
+                    let v: i64 = req
+                        .header("in.in")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    Card::new()
+                        .with_header("tag", tag)
+                        .with_header("out.out", (v + 5).to_string())
+                }
+                "merge-sum" => {
+                    // Requires BOTH `in.a` and `in.b` atomically at the exact same logical tag!
+                    match (req.header("in.a"), req.header("in.b")) {
+                        (Some(a_str), Some(b_str)) => {
+                            let a: i64 = a_str.parse().unwrap_or(0);
+                            let b: i64 = b_str.parse().unwrap_or(0);
+                            Card::new()
+                                .with_header("tag", tag)
+                                .with_header("out.sum", (a + b).to_string())
+                                .with_header("out.detail", format!("a={a}+b={b}={}", a + b))
+                        }
+                        _ => Card::new()
+                            .with_header("tag", tag)
+                            .with_header("error", "glitch: merge-sum missing in.a or in.b"),
+                    }
+                }
+                other => Card::new()
+                    .with_header("tag", tag)
+                    .with_header("error", format!("unknown reactor role '{other}'")),
+            };
+
+            let _ = linux::send_text(data_fd.as_raw_fd(), &reply.render());
+        }
+    }
     Ok(())
 }

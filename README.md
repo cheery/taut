@@ -18,27 +18,26 @@ Taut starts as a lightweight user-space supervisor daemon on standard Linux rath
 
 ## Status
 
-**Phase 2 (Track A→B) Core Complete — 28/28 Tests, Zero External Crates.**
-Rootless Rust Canvas Supervisor with `cgroup v2` freeze/thaw & resource budgets (`memory_max`, `pids_max`, `cpu_max`, OOM→Andon), Landlock ABI 8 state & TCP confinement, live `SOCK_SEQPACKET` control plane (`taut call`, `watch`, `reload`, `graph`), freeze-consistent transactional snapshots & Kaizen journal, multi-hop DAG cycle guard & Reactor levels, Andon Cord, Kanban root WIP limits, reusable `taut_shim` adapter for unmodified Linux binaries, and `taut_mcp` stdio MCP bridge for AI agents (`agy`, etc.). See [`KANBAN.md`](KANBAN.md) and [`docs/decisions/`](docs/decisions/README.md).
+**Phase 1 & Phase 2 Complete — 32/32 Tests, Zero External Crates.**
+Rootless Rust Canvas Supervisor with `cgroup v2` freeze/thaw & resource budgets (`memory_max`, `pids_max`, `cpu_max`, OOM→Andon), Landlock ABI 8 state & TCP confinement, live `SOCK_SEQPACKET` control plane (`taut call`, `react`, `watch`, `reload`, `graph`), freeze-consistent single- & multi-node subgraph transactions + Kaizen journal, multi-hop DAG cycle guard, Lingua Franca superdense `(t, m)` Reactor ports & level-synchronized diamond coordination, Andon Cord, Kanban root WIP limits, reusable `taut_shim` adapter for unmodified Linux binaries, and `taut_mcp` stdio MCP bridge for AI agents (`agy`, etc.). See [`KANBAN.md`](KANBAN.md) and [`docs/decisions/`](docs/decisions/README.md).
 
-### Quick Demo — AI Agent / MCP + Transactional Sandboxed Shell
+### Quick Demos
 
 ```bash
 cargo test
 cargo build
 
-# 1. Start live Canvas daemon with real rootless cgroup v2 + Landlock ABI 8:
+# 1. Deterministic 4-process Lingua Franca Diamond Reactor with real rootless cgroup v2 + Landlock:
+systemd-run --user --scope -p Delegate=yes -- \
+  ./target/debug/taut daemon examples/diamond.canvas --sock /tmp/taut-diamond.sock
+./target/debug/taut react 0,0 until=10 source.x=10 --sock /tmp/taut-diamond.sock
+./target/debug/taut shutdown --sock /tmp/taut-diamond.sock
+
+# 2. Transactional Sandboxed Shell + MCP bridge (`taut_mcp`) for Antigravity (`agy`):
 systemd-run --user --scope -p Delegate=yes -- \
   ./target/debug/taut daemon examples/shim.canvas \
   --sock /tmp/taut-shim.sock --log /tmp/taut-shim.log --snapshots /tmp/taut-shim-snaps
-
-# 2. Plug `taut_mcp` into Antigravity (`agy`) or any MCP client:
-#    command: "/home/henri/taut/target/debug/taut_mcp"
-#    args:    ["--sock", "/tmp/taut-shim.sock"]
-#
-#    Available MCP tools include `taut_step` (atomic TX_BEGIN -> exec -> auto commit/rollback),
-#    `taut_call`, `taut_status`, `taut_graph`, `taut_snapshot`/`restore`, and `taut_andon_pull`
-#    (while `taut andon-clear` stays human-only on the host CLI).
+#    MCP config -> command: "/home/henri/taut/target/debug/taut_mcp", args: ["--sock", "/tmp/taut-shim.sock"]
 ```
 
 ## Repository Map

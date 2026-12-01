@@ -1,4 +1,5 @@
 pub mod canvas;
+pub mod card;
 pub mod client;
 pub mod control;
 pub mod freezer;

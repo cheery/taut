@@ -152,6 +152,21 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
+        Some("react") => {
+            let mut tokens = Vec::new();
+            let mut idx = 2usize;
+            while idx < args.len() && !args[idx].starts_with("--") {
+                tokens.push(args[idx].as_str());
+                idx += 1;
+            }
+            if tokens.len() < 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: taut react <tag> [until=<max_t>] <node.port=val> [...] [--sock <path>]",
+                ));
+            }
+            run_simple_cmd(&args[idx..], &format!("REACT {}", tokens.join(" ")))
+        }
         Some("journal") => {
             let path = require_arg(&args, 2, "taut journal <log_file>")?;
             let cards = Journal::read_cards(&PathBuf::from(path))?;
@@ -184,7 +199,7 @@ fn print_usage() {
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut status | graph | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
-    eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | reload <canvas_file> [--sock <path>]");
+    eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
     eprintln!("  taut journal <log_file>");

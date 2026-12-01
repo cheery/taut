@@ -1,0 +1,50 @@
+# Taut P2.5 Demo Canvas — Deterministic 4-Process Lingua Franca Diamond Reactor
+#
+#   source (level 0) ---> left  (level 1, 80ms slow, x*2) ---\
+#                    \--> right (level 1, fast,      x+5) ----+--> merge (level 2, a+b)
+#   ^                                                                |
+#   \-------------------- after 10 (delayed feedback) ---------------/
+#
+# Terminal 1 (real rootless cgroup v2 + Landlock ABI 8):
+#   systemd-run --user --scope -p Delegate=yes -- \
+#     ./target/debug/taut daemon examples/diamond.canvas --sock /tmp/taut-diamond.sock --log /tmp/taut-diamond.log
+#
+# Terminal 2:
+#   # Run logical wave at t=0 through t=10 (two full diamond ticks: 10 -> 35 -> 110!):
+#   ./target/debug/taut react 0,0 until=10 source.x=10 --sock /tmp/taut-diamond.sock
+#   ./target/debug/taut status --sock /tmp/taut-diamond.sock
+#   ./target/debug/taut shutdown --sock /tmp/taut-diamond.sock
+
+node: source
+cmd: ./target/debug/demo_node reactor pass
+in: x
+out: out
+pulls: none
+cooldown_ms: 2000
+
+node: left
+cmd: ./target/debug/demo_node reactor mul2-slow
+in: in
+out: out
+pulls: none
+cooldown_ms: 2000
+
+node: right
+cmd: ./target/debug/demo_node reactor add5
+in: in
+out: out
+pulls: none
+cooldown_ms: 2000
+
+node: merge
+cmd: ./target/debug/demo_node reactor merge-sum
+in: a, b
+out: sum, detail
+pulls: none
+cooldown_ms: 2000
+
+wire: source.out -> left.in
+wire: source.out -> right.in
+wire: left.out -> merge.a
+wire: right.out -> merge.b
+wire: merge.sum -> source.x after 10

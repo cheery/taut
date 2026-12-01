@@ -118,3 +118,12 @@ Append-only record of verified learnings, invalidated assumptions, environment f
 - **What we built**: Generalized [`Supervisor`](src/supervisor.rs) transactions into `ActiveGroupTx` (`TX_BEGIN <n1> [n2...]`, `TX_BEGIN_SUBGRAPH <root>`, `TX_COMMIT <n|tx_id>`, `TX_ROLLBACK <n|tx_id>`) across CLI and `taut_mcp`.
 - **Key consistency invariant**: `tx_begin_group` and `tx_commit_group` freeze all running participating nodes *simultaneously* before snapshotting any `state_dir`, yielding a globally consistent cross-node point-in-time cut without locking external protocols; `tx_rollback_group` stops & reaps all participating nodes first before restoring every `state_dir`.
 - **Test suite**: 29/29 passing (12 unit + 17 real-process integration tests), zero external crates, zero warnings.
+
+## 2026-12-01 — Session 1 (cont.): P2.5 Verified — Phase 2 Complete (Lingua Franca Reactors)
+
+- **What we built**: Canonical [`Card`](src/card.rs) + superdense `LogicalTag (t, m)`, declarative `in:`/`out:` ports & `wire:` connections (`after <dt>` delayed feedback + static zero-delay cycle validation in [`src/canvas.rs`](src/canvas.rs)), level-synchronized parallel multi-process Reactor coordinator (`Supervisor::reactor_execute`, `REACT`, `taut react`, `taut_react`), and 4-process diamond demo ([`examples/diamond.canvas`](examples/diamond.canvas)).
+- **Key properties verified**:
+  - Zero-delay wires enforce strict topological level barriers across real OS processes (`source -> (left [80ms slow], right [fast]) -> merge`), eliminating diamond race conditions while executing same-level reactors concurrently.
+  - Delayed feedback (`after 10`) advances logical time cleanly (`0,0 -> 10,0`) without triggering zero-delay causality rejection.
+  - Independent multi-process runs produce bit-for-bit identical reaction traces, and all unpinned reactor nodes automatically enter `cgroup.freeze` hysteresis after the wave finishes.
+- **Session 1 milestone**: Both Phase 1 (Spikes 1–7) and Phase 2 (P2.1–P2.5) completed cleanly — **32/32 tests passing** (14 unit + 18 real-process integration tests), **0 external crates**, **0 compiler warnings**, verified live on Ubuntu 26.04 Linux 7.0.

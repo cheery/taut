@@ -147,6 +147,17 @@ pub fn format_event_card(seq: usize, ev: &SupervisorEvent) -> String {
                 .unwrap_or_else(|| "unknown".to_string());
             format!("seq: {seq}\nevent: oom_killed\nnode: {node}\npid: {pid}\nmemory_max: {lim}")
         }
+        SupervisorEvent::ReactorReaction {
+            tag,
+            level,
+            node,
+            inputs,
+            outputs,
+        } => {
+            format!(
+                "seq: {seq}\nevent: reactor_reaction\ntag: {tag}\nlevel: {level}\nnode: {node}\nin: {inputs}\nout: {outputs}"
+            )
+        }
     }
 }
 

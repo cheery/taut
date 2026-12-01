@@ -148,6 +148,10 @@ fn dispatch_tool(sock: &Path, name: &str, args: Option<&JsonValue>) -> (String, 
             };
             run_direct_call(sock, node, card)
         }
+        "taut_react" => match req_str(args, "spec") {
+            Ok(spec) => run_ctl(sock, &format!("REACT {spec}")),
+            Err(e) => (e, true),
+        },
         "taut_step" => {
             let node = match req_str(args, "node") {
                 Ok(n) => n,
@@ -290,6 +294,7 @@ fn tools_manifest_json() -> &'static str {
 {"name":"taut_status","description":"Inspect live Taut Canvas status (backend, Andon halt state, Kanban WIP usage, node states, PIDs, memory usage, and resource limits).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_graph","description":"Inspect the Canvas dependency DAG in Reactor topological order (levels, GC reachability, declared and active capability pulls).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_call","description":"Pull a capability handle to a Canvas node on demand, send one text card directly over SOCK_SEQPACKET, return its response card, and release the lease.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Target Canvas node name"},"card":{"type":"string","description":"Request card text (e.g. shell command for a taut_shim exec node)"}},"required":["node","card"],"additionalProperties":false}},
+{"name":"taut_react","description":"Execute a deterministic Lingua Franca Reactor wave across wired Canvas nodes at logical tag (t,m).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"Arguments for REACT, e.g. '0,0 until=10 source.x=10'"}},"required":["spec"],"additionalProperties":false}},
 {"name":"taut_step","description":"Execute an atomic Poka-Yoke step on a Local-Stateful Canvas node: automatically runs TX_BEGIN, calls the node inside its Landlock + cgroup sandbox, and either commits on success (commit_on_ok=true) or automatically rolls back state on any failure.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Local-Stateful Canvas node name"},"card":{"type":"string","description":"Request card text to execute"},"commit_on_ok":{"type":"boolean","description":"Commit transaction on success (default true; false runs as dry-run and rolls back)"}},"required":["node","card"],"additionalProperties":false}},
 {"name":"taut_pin","description":"Pin a Canvas node as a GC root (subject to Kanban WIP limit and Andon gate).","inputSchema":{"type":"object","properties":{"node":{"type":"string"}},"required":["node"],"additionalProperties":false}},
 {"name":"taut_unpin","description":"Unpin a Canvas node from GC roots, cascading hysteresis freeze and stop to unused dependencies.","inputSchema":{"type":"object","properties":{"node":{"type":"string"}},"required":["node"],"additionalProperties":false}},

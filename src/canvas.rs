@@ -48,6 +48,16 @@ impl ResourceLimits {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wire {
+    pub from_node: String,
+    pub from_port: String,
+    pub to_node: String,
+    pub to_port: String,
+    /// Optional Lingua Franca logical delay (`after <dt>`). `0` = instantaneous (zero-delay).
+    pub after_time: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSpec {
     pub name: String,
     pub program: String,
@@ -72,6 +82,10 @@ pub struct NodeSpec {
     pub andon_on_reject: bool,
     /// Optional cgroup v2 resource limits (`memory.max`, `pids.max`, `cpu.max`).
     pub limits: ResourceLimits,
+    /// Declared Reactor input ports (`in: a, b`).
+    pub in_ports: Vec<String>,
+    /// Declared Reactor output ports (`out: y`).
+    pub out_ports: Vec<String>,
 }
 
 impl NodeSpec {
@@ -92,6 +106,8 @@ impl NodeSpec {
             andon_on_crash: false,
             andon_on_reject: false,
             limits: ResourceLimits::default(),
+            in_ports: Vec::new(),
+            out_ports: Vec::new(),
         }
     }
 }
@@ -101,6 +117,8 @@ pub struct Canvas {
     pub nodes: BTreeMap<String, NodeSpec>,
     /// Optional Kanban WIP limit on simultaneously pinned root nodes.
     pub max_pinned: Option<usize>,
+    /// Directed Reactor port-to-port dataflow wires (`from.port -> to.port [after N]`).
+    pub wires: Vec<Wire>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +186,70 @@ impl Canvas {
             }
         }
 
+        // Validate Reactor port wires and zero-delay causality DAG.
+        self.reactor_levels()?;
+
+        Ok(levels)
+    }
+
+    /// Validate all Reactor `wires` (ports exist, no zero-delay causality cycles) and compute
+    /// Lingua Franca reaction levels (`source = 0`, `downstream = 1 + max(upstream)` for zero-delay wires).
+    /// Delayed wires (`after_time > 0`) advance logical time and are permitted to form feedback loops.
+    pub fn reactor_levels(&self) -> Result<BTreeMap<String, usize>, ParseError> {
+        // Build reverse adjacency (to_node -> zero-delay upstream nodes) while validating ports.
+        let mut upstream: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for name in self.nodes.keys() {
+            upstream.insert(name.clone(), Vec::new());
+        }
+
+        for w in &self.wires {
+            let from_spec = self.nodes.get(&w.from_node).ok_or_else(|| ParseError {
+                message: format!("wire references unknown source node '{}'", w.from_node),
+            })?;
+            let to_spec = self.nodes.get(&w.to_node).ok_or_else(|| ParseError {
+                message: format!("wire references unknown target node '{}'", w.to_node),
+            })?;
+            if !from_spec.out_ports.iter().any(|p| p == &w.from_port) {
+                return Err(ParseError {
+                    message: format!(
+                        "wire references undeclared output port '{}.{}'",
+                        w.from_node, w.from_port
+                    ),
+                });
+            }
+            if !to_spec.in_ports.iter().any(|p| p == &w.to_port) {
+                return Err(ParseError {
+                    message: format!(
+                        "wire references undeclared input port '{}.{}'",
+                        w.to_node, w.to_port
+                    ),
+                });
+            }
+            if w.after_time == 0 {
+                if w.from_node == w.to_node {
+                    return Err(ParseError {
+                        message: format!(
+                            "zero-delay reactor causality cycle: {} -> {} (add 'after <dt>')",
+                            w.from_node, w.to_node
+                        ),
+                    });
+                }
+                upstream
+                    .entry(w.to_node.clone())
+                    .or_default()
+                    .push(w.from_node.clone());
+            }
+        }
+
+        let mut levels: BTreeMap<String, usize> = BTreeMap::new();
+        let mut visiting: Vec<String> = Vec::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+
+        for name in self.nodes.keys() {
+            if !visited.contains(name) {
+                dfs_reactor_level(name, &upstream, &mut visiting, &mut visited, &mut levels)?;
+            }
+        }
         Ok(levels)
     }
 
@@ -201,10 +283,9 @@ impl Canvas {
 }
 
 fn apply_card(canvas: &mut Canvas, lines: &[&str]) -> Result<(), ParseError> {
-    let is_canvas_card = lines
-        .iter()
-        .any(|l| l.starts_with("canvas:") || l.starts_with("max_pinned:"))
-        && !lines.iter().any(|l| l.starts_with("node:"));
+    let is_canvas_card = lines.iter().any(|l| {
+        l.starts_with("canvas:") || l.starts_with("max_pinned:") || l.starts_with("wire:")
+    }) && !lines.iter().any(|l| l.starts_with("node:"));
 
     if is_canvas_card {
         for line in lines {
@@ -224,6 +305,9 @@ fn apply_card(canvas: &mut Canvas, lines: &[&str]) -> Result<(), ParseError> {
                         canvas.max_pinned = Some(n);
                     }
                 }
+                "wire" => {
+                    canvas.wires.push(parse_wire(val.trim())?);
+                }
                 other => {
                     return Err(ParseError {
                         message: format!("unknown canvas field '{other}'"),
@@ -242,6 +326,76 @@ fn apply_card(canvas: &mut Canvas, lines: &[&str]) -> Result<(), ParseError> {
     }
     canvas.nodes.insert(spec.name.clone(), spec);
     Ok(())
+}
+
+fn dfs_reactor_level(
+    node: &str,
+    upstream: &BTreeMap<String, Vec<String>>,
+    visiting: &mut Vec<String>,
+    visited: &mut BTreeSet<String>,
+    levels: &mut BTreeMap<String, usize>,
+) -> Result<usize, ParseError> {
+    if let Some(pos) = visiting.iter().position(|n| n == node) {
+        let mut cycle: Vec<&str> = visiting[pos..].iter().map(String::as_str).collect();
+        cycle.push(node);
+        return Err(ParseError {
+            message: format!(
+                "zero-delay reactor causality cycle: {} (add 'after <dt>')",
+                cycle.join(" <- ")
+            ),
+        });
+    }
+    if let Some(&lvl) = levels.get(node) {
+        return Ok(lvl);
+    }
+
+    visiting.push(node.to_string());
+    let mut max_up: Option<usize> = None;
+    if let Some(ups) = upstream.get(node) {
+        for u in ups {
+            let ul = dfs_reactor_level(u, upstream, visiting, visited, levels)?;
+            max_up = Some(max_up.map_or(ul, |cur| cur.max(ul)));
+        }
+    }
+    visiting.pop();
+    visited.insert(node.to_string());
+
+    let my_level = match max_up {
+        None => 0,
+        Some(u) => u + 1,
+    };
+    levels.insert(node.to_string(), my_level);
+    Ok(my_level)
+}
+
+fn parse_wire(val: &str) -> Result<Wire, ParseError> {
+    let (lhs, rhs_full) = val.split_once("->").ok_or_else(|| ParseError {
+        message: format!("expected 'from.port -> to.port [after N]', got '{val}'"),
+    })?;
+    let (from_node, from_port) = lhs.trim().split_once('.').ok_or_else(|| ParseError {
+        message: format!("expected 'node.port' on left of '->', got '{}'", lhs.trim()),
+    })?;
+
+    let (rhs_endpoint, after_time) = if let Some((ep, delay_str)) = rhs_full.split_once(" after ") {
+        let dt: u64 = delay_str.trim().parse().map_err(|_| ParseError {
+            message: format!("invalid integer after 'after': '{}'", delay_str.trim()),
+        })?;
+        (ep.trim(), dt)
+    } else {
+        (rhs_full.trim(), 0u64)
+    };
+
+    let (to_node, to_port) = rhs_endpoint.split_once('.').ok_or_else(|| ParseError {
+        message: format!("expected 'node.port' on right of '->', got '{rhs_endpoint}'"),
+    })?;
+
+    Ok(Wire {
+        from_node: from_node.trim().to_string(),
+        from_port: from_port.trim().to_string(),
+        to_node: to_node.trim().to_string(),
+        to_port: to_port.trim().to_string(),
+        after_time,
+    })
 }
 
 fn dfs_level(
@@ -299,6 +453,8 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let mut andon_on_crash = false;
     let mut andon_on_reject = false;
     let mut limits = ResourceLimits::default();
+    let mut in_ports: Vec<String> = Vec::new();
+    let mut out_ports: Vec<String> = Vec::new();
 
     for line in lines {
         let (key, val) = line.split_once(':').ok_or_else(|| ParseError {
@@ -412,6 +568,22 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
             "cpu_max" => {
                 limits.cpu_max = Some(parse_cpu_max(val)?);
             }
+            "in" => {
+                for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
+                    let t = tok.trim();
+                    if !t.is_empty() && !in_ports.iter().any(|p| p == t) {
+                        in_ports.push(t.to_string());
+                    }
+                }
+            }
+            "out" => {
+                for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
+                    let t = tok.trim();
+                    if !t.is_empty() && !out_ports.iter().any(|p| p == t) {
+                        out_ports.push(t.to_string());
+                    }
+                }
+            }
             other => {
                 return Err(ParseError {
                     message: format!("unknown field '{other}'"),
@@ -443,6 +615,8 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         andon_on_crash,
         andon_on_reject,
         limits,
+        in_ports,
+        out_ports,
     })
 }
 
@@ -637,5 +811,59 @@ cpu_max: 50%
         assert_eq!(l.memory_max, Some(64 * 1024 * 1024));
         assert_eq!(l.pids_max, Some(16));
         assert_eq!(l.cpu_max, Some((50_000, 100_000)));
+    }
+
+    #[test]
+    fn validates_reactor_diamond_and_rejects_zero_delay_cycle() {
+        let diamond = r#"
+node: source
+cmd: /bin/true
+in: x
+out: out
+
+node: left
+cmd: /bin/true
+in: in
+out: out
+
+node: right
+cmd: /bin/true
+in: in
+out: out
+
+node: merge
+cmd: /bin/true
+in: a, b
+out: out
+
+wire: source.out -> left.in
+wire: source.out -> right.in
+wire: left.out -> merge.a
+wire: right.out -> merge.b
+wire: merge.out -> source.x after 10
+"#;
+        let canvas = Canvas::parse(diamond).expect("parse diamond with delayed feedback");
+        let lvls = canvas.reactor_levels().expect("reactor levels");
+        assert_eq!(lvls["source"], 0);
+        assert_eq!(lvls["left"], 1);
+        assert_eq!(lvls["right"], 1);
+        assert_eq!(lvls["merge"], 2);
+
+        let cyclic = r#"
+node: a
+cmd: /bin/true
+in: i
+out: o
+
+node: b
+cmd: /bin/true
+in: i
+out: o
+
+wire: a.o -> b.i
+wire: b.o -> a.i
+"#;
+        let err = Canvas::parse(cyclic).unwrap_err();
+        assert!(err.message.contains("zero-delay reactor causality cycle"), "{err}");
     }
 }
