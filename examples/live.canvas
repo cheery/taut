@@ -1,0 +1,26 @@
+# Taut Spike 3 Live Daemon Canvas
+#
+# Terminal 1 (with real rootless cgroup.freeze + Landlock):
+#   systemd-run --user --scope -p Delegate=yes -- ./target/debug/taut daemon examples/live.canvas --sock /tmp/taut-live.sock
+#
+# Terminal 2:
+#   ./target/debug/taut status --sock /tmp/taut-live.sock
+#   ./target/debug/taut watch --sock /tmp/taut-live.sock
+#
+# Terminal 3:
+#   ./target/debug/taut pin worker --sock /tmp/taut-live.sock
+#   ./target/debug/taut status --sock /tmp/taut-live.sock
+#   ./target/debug/taut unpin worker --sock /tmp/taut-live.sock
+#   ./target/debug/taut shutdown --sock /tmp/taut-live.sock
+
+node: store
+cmd: ./target/debug/demo_node stateful-service
+state_dir: /tmp/taut-live-state
+sandbox: landlock
+cooldown_ms: 5000
+
+node: worker
+cmd: ./target/debug/demo_node client store hold
+pinned: false
+sandbox: landlock
+cooldown_ms: 0

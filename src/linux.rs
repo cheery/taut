@@ -9,9 +9,14 @@
 use std::ffi::c_void;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const AF_UNIX: i32 = 1;
 pub const SOCK_SEQPACKET: i32 = 5;
+pub const SOCK_NONBLOCK: i32 = 0o4000;
 pub const SOCK_CLOEXEC: i32 = 0o2000000;
 pub const O_CLOEXEC: i32 = 0o2000000;
 
@@ -29,6 +34,7 @@ pub const POLLERR: i16 = 0x0008;
 pub const POLLHUP: i16 = 0x0010;
 pub const POLLNVAL: i16 = 0x0020;
 
+pub const SIGINT: i32 = 2;
 pub const SIGKILL: i32 = 9;
 pub const SIGTERM: i32 = 15;
 pub const SIGCONT: i32 = 18;
@@ -88,7 +94,18 @@ const fn cmsg_len(data_len: usize) -> usize {
     cmsg_align(std::mem::size_of::<CMsgHdr>()) + data_len
 }
 
+#[repr(C)]
+struct SockAddrUn {
+    sun_family: u16,
+    sun_path: [u8; 108],
+}
+
 unsafe extern "C" {
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn bind(fd: i32, addr: *const SockAddrUn, addrlen: u32) -> i32;
+    fn listen(fd: i32, backlog: i32) -> i32;
+    fn accept4(fd: i32, addr: *mut c_void, addrlen: *mut u32, flags: i32) -> i32;
+    fn connect(fd: i32, addr: *const SockAddrUn, addrlen: u32) -> i32;
     fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
     fn pipe2(fds: *mut i32, flags: i32) -> i32;
     fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
@@ -99,6 +116,120 @@ unsafe extern "C" {
     fn setsid() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, wstatus: *mut i32, options: i32) -> i32;
+    fn getuid() -> u32;
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+}
+
+pub fn install_shutdown_handlers() {
+    SHUTDOWN_FLAG.store(false, Ordering::SeqCst);
+    unsafe {
+        signal(SIGINT, handle_shutdown_signal);
+        signal(SIGTERM, handle_shutdown_signal);
+    }
+}
+
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_FLAG.load(Ordering::SeqCst)
+}
+
+pub fn current_uid() -> u32 {
+    unsafe { getuid() }
+}
+
+fn make_sockaddr_un(path: &Path) -> io::Result<(SockAddrUn, u32)> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.len() >= 108 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unix socket path length must be 1..107 bytes: {}", path.display()),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unix socket path contains NUL byte",
+        ));
+    }
+    let mut addr = SockAddrUn {
+        sun_family: AF_UNIX as u16,
+        sun_path: [0u8; 108],
+    };
+    addr.sun_path[..bytes.len()].copy_from_slice(bytes);
+    let len = (std::mem::size_of::<u16>() + bytes.len() + 1) as u32;
+    Ok((addr, len))
+}
+
+/// Bind and listen on an owner-only (`0600`) `AF_UNIX` `SOCK_SEQPACKET` control socket.
+pub fn seqpacket_bind(path: &Path) -> io::Result<OwnedFd> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(path);
+
+    let raw = unsafe { socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let (addr, len) = make_sockaddr_un(path)?;
+    let rc = unsafe { bind(fd.as_raw_fd(), &addr, len) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    let rc = unsafe { listen(fd.as_raw_fd(), 64) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+/// Non-blocking accept on a `SOCK_SEQPACKET` listener; returns `Ok(None)` on `EAGAIN`.
+pub fn seqpacket_accept(listener: RawFd) -> io::Result<Option<OwnedFd>> {
+    loop {
+        let raw = unsafe {
+            accept4(
+                listener,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                SOCK_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        return Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }));
+    }
+}
+
+/// Connect to a bound `AF_UNIX` `SOCK_SEQPACKET` control socket.
+pub fn seqpacket_connect(path: &Path) -> io::Result<OwnedFd> {
+    let raw = unsafe { socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let (addr, len) = make_sockaddr_un(path)?;
+    let rc = unsafe { connect(fd.as_raw_fd(), &addr, len) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
 }
 
 /// Create a connected pair of `AF_UNIX` `SOCK_SEQPACKET` sockets with `SOCK_CLOEXEC`.
@@ -377,5 +508,25 @@ mod tests {
     fn pidfd_open_works_for_self() {
         let pidfd = pidfd_open(std::process::id()).expect("pidfd_open");
         assert!(pidfd.as_raw_fd() >= 0);
+    }
+
+    #[test]
+    fn seqpacket_bind_connect_accept_roundtrip() {
+        let sock_path = std::env::temp_dir().join(format!("taut-linux-test-{}.sock", std::process::id()));
+        let listener = seqpacket_bind(&sock_path).expect("bind");
+        let client = seqpacket_connect(&sock_path).expect("connect");
+        let server = seqpacket_accept(listener.as_raw_fd())
+            .expect("accept")
+            .expect("client ready");
+
+        send_text(client.as_raw_fd(), "STATUS").unwrap();
+        let (req, _) = recv_packet_with_fds(server.as_raw_fd()).unwrap().unwrap();
+        assert_eq!(req, b"STATUS");
+
+        send_text(server.as_raw_fd(), "OK\n\nnode: a").unwrap();
+        let (rep, _) = recv_packet_with_fds(client.as_raw_fd()).unwrap().unwrap();
+        assert_eq!(rep, b"OK\n\nnode: a");
+
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

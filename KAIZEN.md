@@ -46,3 +46,10 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - Building the Landlock ruleset fd in the **parent** before `fork()` and running only `prctl(PR_SET_NO_NEW_PRIVS)` + `landlock_restrict_self` + `close` inside `pre_exec` keeps `pre_exec` 100% async-signal-safe and prevents children from bypassing confinement before `main()`.
   - Landlock ABI >= 6 `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL` and ABI >= 4 `LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP` work seamlessly alongside inherited/passed `SOCK_SEQPACKET` + `SCM_RIGHTS` capability fds, enforcing ADR 0002 (Pure / Local-Stateful / External-Effect) directly in the kernel (`EACCES`).
 - **ADR promoted**: Marked [`0002-state-and-effect-boundaries.md`](docs/decisions/0002-state-and-effect-boundaries.md) as Accepted & Validated.
+
+## 2026-12-01 — Session 1 (cont.): Spike 3 Verified (Live Control Plane & Hot Reload)
+
+- **Live Spike 2 host check**: User ran `examples/stateful.canvas` 3 times consecutively on `carbon` under `systemd-run --user --scope -p Delegate=yes`: `cgroup-v2` + Landlock ABI 8 persisted `count=1 -> 2 -> 3` across cold restarts cleanly.
+- **What we built in Spike 3**: Owner-only (`0600`) `AF_UNIX` `SOCK_SEQPACKET` control plane ([`src/control.rs`](src/control.rs)) integrated directly into `Supervisor::step()`'s single-threaded `poll()` loop (`pending_clients` + `watchers` never block the supervisor), hot `RELOAD` diff reconciliation preserving untouched running PIDs, `SIGINT`/`SIGTERM` clean daemon shutdown, and CLI commands (`daemon`, `status`, `pin`, `unpin`, `reload`, `events`, `watch`, `shutdown`).
+- **Concurrency catch**: Upgrading `demo_node stateful-service` from a single-peer loop to `poll()` over `[ctrl_fd, peers...]` enabled multiple concurrent pullers (`worker` holding a lease while hot-reloaded `c` pulls `store` simultaneously) — good pattern for all Taut-native services going forward.
+- **Test suite**: 12/12 passing (6 unit + 6 real-process integration tests) in ~1.3s with zero external crates.

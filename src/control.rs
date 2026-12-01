@@ -1,0 +1,199 @@
+//! Live Canvas control plane over an owner-only `AF_UNIX` `SOCK_SEQPACKET` socket.
+//!
+//! Protocol (plain-text cards, framed atomically by `SOCK_SEQPACKET`):
+//! - `STATUS`         -> multi-card snapshot of backend & every Canvas node
+//! - `PIN <node>`     -> pin node as GC root & reconcile
+//! - `UNPIN <node>`   -> unpin node & reconcile (cascades freeze/stop)
+//! - `EVENTS`         -> full recorded session event log
+//! - `WATCH`          -> subscribes socket to live `SupervisorEvent` cards
+//! - `RELOAD <path>`  -> parse declarative Canvas file and diff-reconcile live
+//! - `SHUTDOWN`       -> gracefully stop/reap all nodes and exit daemon
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use crate::linux;
+use crate::supervisor::SupervisorEvent;
+
+/// Default rootless control socket path (`$XDG_RUNTIME_DIR/taut.sock` or `/tmp/taut-<uid>.sock`).
+pub fn default_socket_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return p.join("taut.sock");
+        }
+    }
+    std::env::temp_dir().join(format!("taut-{}.sock", linux::current_uid()))
+}
+
+/// Format a single `SupervisorEvent` as a concise plain-text card.
+pub fn format_event_card(seq: usize, ev: &SupervisorEvent) -> String {
+    match ev {
+        SupervisorEvent::Spawned { node, pid } => {
+            format!("seq: {seq}\nevent: spawned\nnode: {node}\npid: {pid}")
+        }
+        SupervisorEvent::Confined {
+            node,
+            pid,
+            state_dir,
+        } => {
+            let sd = state_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none".to_string());
+            format!("seq: {seq}\nevent: confined\nnode: {node}\npid: {pid}\nstate_dir: {sd}")
+        }
+        SupervisorEvent::PullGranted { from, to, lease_id } => {
+            format!("seq: {seq}\nevent: pull_granted\nfrom: {from}\nto: {to}\nlease_id: {lease_id}")
+        }
+        SupervisorEvent::LeaseReleased { from, to, lease_id } => {
+            format!(
+                "seq: {seq}\nevent: lease_released\nfrom: {from}\nto: {to}\nlease_id: {lease_id}"
+            )
+        }
+        SupervisorEvent::Frozen { node, pid } => {
+            format!("seq: {seq}\nevent: frozen\nnode: {node}\npid: {pid}")
+        }
+        SupervisorEvent::Thawed { node, pid } => {
+            format!("seq: {seq}\nevent: thawed\nnode: {node}\npid: {pid}")
+        }
+        SupervisorEvent::Stopping { node, pid } => {
+            format!("seq: {seq}\nevent: stopping\nnode: {node}\npid: {pid}")
+        }
+        SupervisorEvent::Killed { node, pid } => {
+            format!("seq: {seq}\nevent: killed\nnode: {node}\npid: {pid}")
+        }
+        SupervisorEvent::Exited { node, pid, status } => {
+            format!("seq: {seq}\nevent: exited\nnode: {node}\npid: {pid}\nstatus: {status}")
+        }
+    }
+}
+
+pub struct ControlServer {
+    sock_path: PathBuf,
+    pub(crate) listener: OwnedFd,
+    pub(crate) pending_clients: Vec<(u64, OwnedFd)>,
+    pub(crate) watchers: Vec<(u64, OwnedFd)>,
+    next_conn_id: u64,
+    last_broadcast_idx: usize,
+    pub(crate) shutdown_requested: bool,
+}
+
+impl ControlServer {
+    pub fn bind(sock_path: impl Into<PathBuf>) -> io::Result<Self> {
+        let sock_path = sock_path.into();
+        let listener = linux::seqpacket_bind(&sock_path)?;
+        Ok(Self {
+            sock_path,
+            listener,
+            pending_clients: Vec::new(),
+            watchers: Vec::new(),
+            next_conn_id: 1,
+            last_broadcast_idx: 0,
+            shutdown_requested: false,
+        })
+    }
+
+    pub fn sock_path(&self) -> &Path {
+        &self.sock_path
+    }
+
+    pub(crate) fn accept_all(&mut self) -> io::Result<()> {
+        while let Some(fd) = linux::seqpacket_accept(self.listener.as_raw_fd())? {
+            let id = self.next_conn_id;
+            self.next_conn_id += 1;
+            self.pending_clients.push((id, fd));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_pending(&mut self, conn_id: u64) -> Option<OwnedFd> {
+        let pos = self.pending_clients.iter().position(|(id, _)| *id == conn_id)?;
+        Some(self.pending_clients.swap_remove(pos).1)
+    }
+
+    pub(crate) fn add_watcher(&mut self, fd: OwnedFd, current_event_len: usize) {
+        let id = self.next_conn_id;
+        self.next_conn_id += 1;
+        // Start streaming from current cursor so watcher sees live events going forward.
+        if self.watchers.is_empty() {
+            self.last_broadcast_idx = current_event_len;
+        }
+        self.watchers.push((id, fd));
+    }
+
+    pub(crate) fn drop_watcher(&mut self, conn_id: u64) {
+        self.watchers.retain(|(id, _)| *id != conn_id);
+    }
+
+    pub(crate) fn broadcast_new_events(&mut self, events: &[SupervisorEvent]) {
+        if self.watchers.is_empty() {
+            self.last_broadcast_idx = events.len();
+            return;
+        }
+        if self.last_broadcast_idx >= events.len() {
+            return;
+        }
+        let mut dead: Vec<u64> = Vec::new();
+        for (seq, ev) in events.iter().enumerate().skip(self.last_broadcast_idx) {
+            let card = format_event_card(seq + 1, ev);
+            for (id, fd) in &self.watchers {
+                if linux::send_text(fd.as_raw_fd(), &card).is_err() {
+                    dead.push(*id);
+                }
+            }
+        }
+        self.last_broadcast_idx = events.len();
+        if !dead.is_empty() {
+            self.watchers.retain(|(id, _)| !dead.contains(id));
+        }
+    }
+}
+
+impl Drop for ControlServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.sock_path);
+    }
+}
+
+/// Send one control command card to a running `taut daemon` and return the response card.
+pub fn send_command(sock_path: &Path, command: &str) -> io::Result<String> {
+    let fd = linux::seqpacket_connect(sock_path)?;
+    linux::send_text(fd.as_raw_fd(), command)?;
+    match linux::recv_packet_with_fds(fd.as_raw_fd())? {
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "daemon closed control connection",
+        )),
+        Some((bytes, _)) => String::from_utf8(bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
+}
+
+/// Connect to a running `taut daemon` and subscribe to live `SupervisorEvent` cards.
+pub fn open_watch(sock_path: &Path) -> io::Result<OwnedFd> {
+    let fd = linux::seqpacket_connect(sock_path)?;
+    linux::send_text(fd.as_raw_fd(), "WATCH")?;
+    let Some((bytes, _)) = linux::recv_packet_with_fds(fd.as_raw_fd())? else {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "daemon closed watch connection",
+        ));
+    };
+    let reply = String::from_utf8_lossy(&bytes);
+    if !reply.starts_with("OK") {
+        return Err(io::Error::other(reply.to_string()));
+    }
+    Ok(fd)
+}
+
+/// Read the next streamed event card from a `WATCH` fd (`Ok(None)` on daemon shutdown/EOF).
+pub fn recv_watch_card(fd: &OwnedFd) -> io::Result<Option<String>> {
+    match linux::recv_packet_with_fds(fd.as_raw_fd())? {
+        None => Ok(None),
+        Some((bytes, _)) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
+}

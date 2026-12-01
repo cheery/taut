@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::canvas::{Canvas, NodeSpec, SandboxMode};
 use crate::client::{TAUT_CTRL_FD_ENV, TAUT_STATE_DIR_ENV};
+use crate::control::{ControlServer, format_event_card};
 use crate::freezer::ProcessController;
 use crate::landlock::{self, LandlockPolicy};
 use crate::linux::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd};
@@ -76,11 +77,21 @@ impl NodeRuntime {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadSummary {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+}
+
 #[derive(Clone, Copy)]
 enum PollTag {
     Control(usize),
     Pidfd(usize),
     Lease(usize, u64),
+    ControlListener,
+    ControlClient(u64),
+    Watcher(u64),
 }
 
 pub struct Supervisor<C: ProcessController> {
@@ -89,6 +100,7 @@ pub struct Supervisor<C: ProcessController> {
     controller: C,
     next_lease_id: u64,
     events: Vec<SupervisorEvent>,
+    control: Option<ControlServer>,
 }
 
 impl<C: ProcessController> Supervisor<C> {
@@ -113,7 +125,21 @@ impl<C: ProcessController> Supervisor<C> {
             controller,
             next_lease_id: 1,
             events: Vec::new(),
+            control: None,
         }
+    }
+
+    /// Bind an owner-only `AF_UNIX` `SOCK_SEQPACKET` control plane socket to this supervisor.
+    pub fn bind_control(&mut self, sock_path: impl Into<PathBuf>) -> io::Result<()> {
+        let server = ControlServer::bind(sock_path)?;
+        self.control = Some(server);
+        Ok(())
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|c| c.shutdown_requested)
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -154,11 +180,108 @@ impl<C: ProcessController> Supervisor<C> {
         self.reconcile_node(idx)
     }
 
+    /// Diff-reconcile a newly parsed Canvas against the live supervisor without disturbing unchanged running nodes.
+    pub fn reload_canvas(&mut self, next: Canvas) -> io::Result<ReloadSummary> {
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        let mut removed = 0usize;
+
+        let next_names: Vec<String> = next.nodes.keys().cloned().collect();
+
+        // 1. Add new nodes and update existing specs/pins.
+        for (name, spec) in next.nodes {
+            if let Some(&idx) = self.index.get(&name) {
+                let changed = self.nodes[idx].spec != spec || self.nodes[idx].pinned != spec.pinned;
+                self.nodes[idx].pinned = spec.pinned;
+                self.nodes[idx].spec = spec;
+                if changed {
+                    updated += 1;
+                }
+                self.reconcile_node(idx)?;
+            } else {
+                let idx = self.nodes.len();
+                let pinned = spec.pinned;
+                self.index.insert(name, idx);
+                self.nodes.push(NodeRuntime {
+                    spec,
+                    pinned,
+                    state: NodeState::Stopped,
+                    ctrl_fd: None,
+                    pidfd: None,
+                    inbound_leases: Vec::new(),
+                });
+                added += 1;
+                self.reconcile_node(idx)?;
+            }
+        }
+
+        // 2. Unpin any nodes removed from the declarative Canvas so GC freezes/stops them cleanly.
+        for idx in 0..self.nodes.len() {
+            if !next_names.iter().any(|n| n == &self.nodes[idx].spec.name)
+                && self.nodes[idx].pinned
+            {
+                self.nodes[idx].pinned = false;
+                removed += 1;
+                self.reconcile_node(idx)?;
+            }
+        }
+
+        Ok(ReloadSummary {
+            added,
+            updated,
+            removed,
+        })
+    }
+
+    /// Render the full live Canvas state as blank-line-separated plain-text cards.
+    pub fn format_status_cards(&self) -> String {
+        let mut cards = Vec::with_capacity(self.nodes.len() + 1);
+        cards.push(format!("backend: {}", self.controller.backend_name()));
+
+        for node in &self.nodes {
+            let (state_str, pid_line) = match node.state {
+                NodeState::Stopped => ("stopped", None),
+                NodeState::Running { pid } => ("running", Some(pid)),
+                NodeState::Frozen { pid, .. } => ("frozen", Some(pid)),
+                NodeState::Stopping { pid, .. } => ("stopping", Some(pid)),
+            };
+            let mut lines = vec![
+                format!("node: {}", node.spec.name),
+                format!("state: {state_str}"),
+            ];
+            if let Some(pid) = pid_line {
+                lines.push(format!("pid: {pid}"));
+            }
+            lines.push(format!("pinned: {}", node.pinned));
+            lines.push(format!("leases: {}", node.inbound_leases.len()));
+            if let Some(ref sd) = node.spec.state_dir {
+                lines.push(format!("state_dir: {}", sd.display()));
+            }
+            cards.push(lines.join("\n"));
+        }
+
+        cards.join("\n\n")
+    }
+
+    /// Render all recorded session events as blank-line-separated plain-text cards.
+    pub fn format_events_cards(&self) -> String {
+        if self.events.is_empty() {
+            return "events: 0".to_string();
+        }
+        self.events
+            .iter()
+            .enumerate()
+            .map(|(i, ev)| format_event_card(i + 1, ev))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     /// Reconcile every node's actual state against its current demand (pinned + inbound leases).
     pub fn reconcile_all(&mut self) -> io::Result<()> {
         for idx in 0..self.nodes.len() {
             self.reconcile_node(idx)?;
         }
+        self.broadcast_control_events();
         Ok(())
     }
 
@@ -166,6 +289,7 @@ impl<C: ProcessController> Supervisor<C> {
     pub fn step(&mut self, max_wait: Duration) -> io::Result<()> {
         let now = Instant::now();
         self.process_timers(now)?;
+        self.broadcast_control_events();
 
         let mut poll_fds: Vec<PollFd> = Vec::new();
         let mut tags: Vec<PollTag> = Vec::new();
@@ -197,6 +321,33 @@ impl<C: ProcessController> Supervisor<C> {
             }
         }
 
+        if let Some(ref ctl) = self.control {
+            poll_fds.push(PollFd {
+                fd: ctl.listener.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+            tags.push(PollTag::ControlListener);
+
+            for (conn_id, fd) in &ctl.pending_clients {
+                poll_fds.push(PollFd {
+                    fd: fd.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::ControlClient(*conn_id));
+            }
+
+            for (conn_id, fd) in &ctl.watchers {
+                poll_fds.push(PollFd {
+                    fd: fd.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::Watcher(*conn_id));
+            }
+        }
+
         let wait = self.compute_wait(now, max_wait);
         let timeout_ms = wait.as_millis().min(i32::MAX as u128) as i32;
 
@@ -210,10 +361,12 @@ impl<C: ProcessController> Supervisor<C> {
 
         let ready = linux::poll_fds(&mut poll_fds, timeout_ms)?;
         if ready > 0 {
-            // Collect triggered events before mutating node vectors.
             let mut expired_leases: Vec<(usize, u64)> = Vec::new();
             let mut control_ready: Vec<usize> = Vec::new();
             let mut exited_nodes: Vec<usize> = Vec::new();
+            let mut accept_control = false;
+            let mut ready_ctl_clients: Vec<u64> = Vec::new();
+            let mut dead_watchers: Vec<u64> = Vec::new();
 
             for (pfd, tag) in poll_fds.iter().zip(tags.iter()) {
                 if pfd.revents == 0 {
@@ -233,6 +386,17 @@ impl<C: ProcessController> Supervisor<C> {
                             exited_nodes.push(idx);
                         }
                     }
+                    PollTag::ControlListener => {
+                        accept_control = true;
+                    }
+                    PollTag::ControlClient(conn_id) => {
+                        ready_ctl_clients.push(conn_id);
+                    }
+                    PollTag::Watcher(conn_id) => {
+                        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL | POLLIN)) != 0 {
+                            dead_watchers.push(conn_id);
+                        }
+                    }
                 }
             }
 
@@ -250,9 +414,95 @@ impl<C: ProcessController> Supervisor<C> {
             for idx in exited_nodes {
                 self.reap_node(idx)?;
             }
+
+            // 4. Prune disconnected watch clients & handle external Canvas control commands.
+            if !dead_watchers.is_empty()
+                && let Some(ref mut ctl) = self.control
+            {
+                for id in dead_watchers {
+                    ctl.drop_watcher(id);
+                }
+            }
+
+            if accept_control && let Some(ref mut ctl) = self.control {
+                ctl.accept_all()?;
+            }
+
+            for conn_id in ready_ctl_clients {
+                self.handle_external_control_client(conn_id)?;
+            }
         }
 
         self.process_timers(Instant::now())?;
+        self.broadcast_control_events();
+        Ok(())
+    }
+
+    fn broadcast_control_events(&mut self) {
+        if let Some(ref mut ctl) = self.control {
+            ctl.broadcast_new_events(&self.events);
+        }
+    }
+
+    fn handle_external_control_client(&mut self, conn_id: u64) -> io::Result<()> {
+        let Some(fd) = self.control.as_mut().and_then(|c| c.take_pending(conn_id)) else {
+            return Ok(());
+        };
+        let Ok(Some((bytes, _))) = linux::recv_packet_with_fds(fd.as_raw_fd()) else {
+            return Ok(());
+        };
+        let raw_cmd = String::from_utf8_lossy(&bytes);
+        let cmd = raw_cmd.trim();
+
+        if cmd == "WATCH" {
+            self.broadcast_control_events();
+            let _ = linux::send_text(fd.as_raw_fd(), "OK watching");
+            let len = self.events.len();
+            if let Some(ref mut ctl) = self.control {
+                ctl.add_watcher(fd, len);
+            }
+            return Ok(());
+        }
+
+        let reply = if cmd == "STATUS" {
+            self.format_status_cards()
+        } else if cmd == "EVENTS" {
+            self.format_events_cards()
+        } else if cmd == "SHUTDOWN" {
+            if let Some(ref mut ctl) = self.control {
+                ctl.shutdown_requested = true;
+            }
+            "OK shutting down".to_string()
+        } else if let Some(node) = cmd.strip_prefix("PIN ") {
+            let node = node.trim();
+            match self.pin(node) {
+                Ok(()) => format!("OK pinned {node}"),
+                Err(e) => format!("ERR {e}"),
+            }
+        } else if let Some(node) = cmd.strip_prefix("UNPIN ") {
+            let node = node.trim();
+            match self.unpin(node) {
+                Ok(()) => format!("OK unpinned {node}"),
+                Err(e) => format!("ERR {e}"),
+            }
+        } else if let Some(path) = cmd.strip_prefix("RELOAD ") {
+            let path = path.trim();
+            match fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|src| Canvas::parse(&src).map_err(|e| e.to_string()))
+                .and_then(|next| self.reload_canvas(next).map_err(|e| e.to_string()))
+            {
+                Ok(sum) => format!(
+                    "OK reloaded\nadded: {}\nupdated: {}\nremoved: {}",
+                    sum.added, sum.updated, sum.removed
+                ),
+                Err(e) => format!("ERR {e}"),
+            }
+        } else {
+            format!("ERR unknown command '{cmd}'")
+        };
+
+        let _ = linux::send_text(fd.as_raw_fd(), &reply);
         Ok(())
     }
 

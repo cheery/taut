@@ -18,7 +18,7 @@ Taut starts as a lightweight user-space supervisor daemon on standard Linux rath
 
 ## Status
 
-**Phase 1 — Spike 2 Complete (Rootless Pull Canvas Supervisor + Landlock ABI 8 State Confinement).**
+**Phase 1 — Spike 3 Complete (Live Rootless Canvas Daemon + Landlock ABI 8 + Control Plane).**
 v1 leads with a **strictly rootless Canvas Supervisor in Rust** for Taut-native components (see [`docs/decisions/0001-v1-scope-canvas-supervisor.md`](docs/decisions/0001-v1-scope-canvas-supervisor.md) and [`0002-state-and-effect-boundaries.md`](docs/decisions/0002-state-and-effect-boundaries.md)). Active work and next pull live in [`KANBAN.md`](KANBAN.md).
 
 ### Quick Demo
@@ -26,10 +26,19 @@ v1 leads with a **strictly rootless Canvas Supervisor in Rust** for Taut-native 
 ```bash
 cargo test
 cargo build
-# Pull lifecycle + real rootless cgroup.freeze + Landlock on Ubuntu:
-systemd-run --user --scope -p Delegate=yes -- ./target/debug/taut run examples/demo.canvas
-# Landlock-confined Local-Stateful service (run twice to see count=1 -> count=2):
-systemd-run --user --scope -p Delegate=yes -- ./target/debug/taut run examples/stateful.canvas
+
+# Terminal 1 — Start live Canvas daemon with real rootless cgroup.freeze + Landlock ABI 8:
+systemd-run --user --scope -p Delegate=yes -- \
+  ./target/debug/taut daemon examples/live.canvas --sock /tmp/taut-live.sock
+
+# Terminal 2 — Stream live event cards:
+./target/debug/taut watch --sock /tmp/taut-live.sock
+
+# Terminal 3 — Inspect and pull/unpin nodes live:
+./target/debug/taut status --sock /tmp/taut-live.sock
+./target/debug/taut pin worker --sock /tmp/taut-live.sock
+./target/debug/taut unpin worker --sock /tmp/taut-live.sock
+./target/debug/taut shutdown --sock /tmp/taut-live.sock
 ```
 
 ## Repository Map

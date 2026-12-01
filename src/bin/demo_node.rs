@@ -19,11 +19,11 @@
 use std::fs;
 use std::io;
 use std::net::TcpStream;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
 use taut::client::TautClient;
-use taut::linux;
+use taut::linux::{self, POLLERR, POLLHUP, POLLIN, PollFd};
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -94,10 +94,42 @@ fn run_stateful_service(client: TautClient) -> io::Result<()> {
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
 
-    while let Some((_caller, data_fd)) = client.accept()? {
-        loop {
-            match linux::recv_packet_with_fds(data_fd.as_raw_fd())? {
+    // Multiplex supervisor ACCEPT control socket + all concurrent peer data channels via poll().
+    let mut peers: Vec<OwnedFd> = Vec::new();
+    loop {
+        let mut pfds = Vec::with_capacity(1 + peers.len());
+        pfds.push(PollFd {
+            fd: client.ctrl_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        });
+        for p in &peers {
+            pfds.push(PollFd {
+                fd: p.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+        }
+
+        linux::poll_fds(&mut pfds, -1)?;
+
+        // 1. Check incoming ACCEPT from supervisor.
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+            match client.accept()? {
                 None => break,
+                Some((_caller, data_fd)) => peers.push(data_fd),
+            }
+        }
+
+        // 2. Check active peer connections (reverse index so swap_remove is safe).
+        let mut closed = Vec::new();
+        for (i, pfd) in pfds[1..].iter().enumerate() {
+            if pfd.revents == 0 {
+                continue;
+            }
+            let fd = peers[i].as_raw_fd();
+            match linux::recv_packet_with_fds(fd)? {
+                None => closed.push(i),
                 Some((bytes, _fds)) => {
                     let cmd = String::from_utf8_lossy(&bytes);
                     let cmd = cmd.trim();
@@ -108,10 +140,9 @@ fn run_stateful_service(client: TautClient) -> io::Result<()> {
                                 "OK pid={pid} count={counter} state_dir={}",
                                 state_dir.display()
                             ),
-                            Err(e) => format!(
-                                "ERR_WRITE errno={}",
-                                e.raw_os_error().unwrap_or(-1)
-                            ),
+                            Err(e) => {
+                                format!("ERR_WRITE errno={}", e.raw_os_error().unwrap_or(-1))
+                            }
                         }
                     } else if let Some(path) = cmd.strip_prefix("try-write ") {
                         match fs::write(path.trim(), "unauthorized-escape\n") {
@@ -131,9 +162,12 @@ fn run_stateful_service(client: TautClient) -> io::Result<()> {
                     } else {
                         format!("ERR unknown command '{cmd}'")
                     };
-                    let _ = linux::send_text(data_fd.as_raw_fd(), &reply);
+                    let _ = linux::send_text(fd, &reply);
                 }
             }
+        }
+        for i in closed.into_iter().rev() {
+            peers.swap_remove(i);
         }
     }
     Ok(())
