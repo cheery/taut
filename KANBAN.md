@@ -16,9 +16,13 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ---
 
-## Ready (Next Pull — Phase 3 Candidates)
+## Ready (Next Pull — Phase 3 Candidates, aligned with [`docs/principles.md`](docs/principles.md))
 
-- [ ] **Phase 3 Scoping (ADR 0004)**: Decide next frontier based on real daily usage — e.g. (a) Kaizen automated replay command (`taut replay <journal> --from <seq>`) re-executing logged steps/waves from a snapshot, (b) spatial/TUI Canvas visualizer (`taut top`), or (c) immutable content-addressed tool bundles (Nix / OCI).
+- [ ] **P3.1 — Zero Silent Errors (Node `stderr` Capture & Fault Surfacing)**: Capture per-node `stderr` ring-buffers in the supervisor, surface `last_error` / recent faults in `STATUS` and Andon diagnostics, and eliminate silent journal/control I/O error drops.
+- [ ] **P3.2 — Canvas Session Resume & `QUIESCE` Protocol**: Persist live Canvas runtime state (`pinned` roots, `wip_limit`, snapshot refs) across daemon restarts and send a clean `QUIESCE` card before `SIGTERM` so components reopen exactly where they left off.
+- [ ] **P3.3 — Effortless Install Verification (`taut verify`)**: Disposable sandboxed dry-run install/launch + contract smoke test inside a temporary `state_dir`, Landlock domain, and cgroup budget with zero host residue.
+- [ ] **P3.4 — Security Hardening (Default-Deny `pulls`, SHA-256 Binary Pinning, seccomp-bpf)**: Tighten default manifest confinement and executable integrity checks.
+- [ ] **P3.5 — Automated Kaizen Replay (`taut replay`)**: Rewind to a logged snapshot from a Kaizen journal and deterministically re-run a failed step or Reactor wave.
 
 ---
 

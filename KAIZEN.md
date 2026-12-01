@@ -127,3 +127,8 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - Delayed feedback (`after 10`) advances logical time cleanly (`0,0 -> 10,0`) without triggering zero-delay causality rejection.
   - Independent multi-process runs produce bit-for-bit identical reaction traces, and all unpinned reactor nodes automatically enter `cgroup.freeze` hysteresis after the wave finishes.
 - **Session 1 milestone**: Both Phase 1 (Spikes 1–7) and Phase 2 (P2.1–P2.5) completed cleanly — **32/32 tests passing** (14 unit + 18 real-process integration tests), **0 external crates**, **0 compiler warnings**, verified live on Ubuntu 26.04 Linux 7.0.
+
+## 2026-12-01 — Session 1 (cont.): Founding Principles & Phase 3 Goals Recorded
+
+- **What we did**: Captured the user's 8 core environment expectations in [`docs/principles.md`](docs/principles.md) with an honest gap audit against Phase 1–2 reality, linked from [`README.md`](README.md), and translated the concrete gaps into prioritized Phase 3 candidates (`P3.1`–`P3.5`) in [`KANBAN.md`](KANBAN.md).
+- **Honest self-audit highlights**: Strongest today on AI-native workflows (`taut_mcp`, `taut_step`, cards), Landlock/cgroup confinement, and local-first design; biggest real gaps to tackle in Phase 3 are zero-silent-errors (`stderr` ring-buffer & `last_error` surfacing), Canvas session resume + `QUIESCE`, effortless `taut verify` install testing, and default-deny `pulls` / binary hash pinning / seccomp-bpf.

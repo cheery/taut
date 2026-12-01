@@ -1,0 +1,89 @@
+# Taut Design Principles & Quality Invariants
+
+Living north-star checklist for Taut as a Lean, AI-native Linux working environment.
+Every principle below is tracked honestly against **what is verified today** and **what concrete engineering goals remain**.
+
+---
+
+## 1. Inspectable & Confined to Declared Interfaces and Spec
+*Programs should be inspectable and strictly limited to their own declared interfaces and specification.*
+
+- **Verified today**:
+  - Landlock ABI 8 confines filesystem writes to explicit `TAUT_STATE_DIR` / `rw_path`, blocks undeclared TCP (`allow_tcp: false`), and scopes signals/abstract Unix sockets.
+  - Declared `pulls:` whitelists enforce capability ACLs; `in:`/`out:` ports and `wire:`s are statically validated against undeclared endpoints and zero-delay cycles.
+  - Live introspection via `STATUS`, `GRAPH`, `EVENTS`, `WATCH`, and the append-only Kaizen journal.
+- **Open goals**:
+  - Make capability pulls **default-deny** (`pulls: none` unless explicitly listed, replacing the Phase 1 backward-compat open default).
+  - Add lightweight port/card contract validation and a `taut inspect <node>` view showing effective Landlock paths, resource budgets, ports, and recent faults.
+
+## 2. Effortless Install Verification
+*Testing whether a program installs and works as expected must be trivial and risk-free.*
+
+- **Verified today**:
+  - Primitives exist (`taut_shim`, Landlock, `TX_BEGIN`/`TX_ROLLBACK`, disposable `state_dir`), and Taut's own 32-test suite runs in ~2 seconds.
+- **Open goals**:
+  - Add **`taut verify <canvas|component>`**: runs an isolated, ephemeral dry-run installation & smoke test inside a temporary `state_dir` + Landlock + cgroup v2 budget, checks readiness/contract health, reports pass/fail clearly, and discards all temporary state with zero host residue.
+  - Pair with reproducible tool packaging (Nix/OCI/content-addressed bundles) once chosen.
+
+## 3. Secure by Design
+*Security is a default architectural property, not an afterthought.*
+
+- **Verified today**:
+  - Strictly rootless (no privileged daemon); `PR_SET_NO_NEW_PRIVS` + Landlock enacted in `pre_exec` before `execve`; default-deny TCP; owner-only (`0600`) Unix control socket; explicit `TAUT_STATE_DIR` (no hidden state); cgroup v2 `memory.max`/`pids.max`/`cpu.max`; human-only `taut andon-clear` (withheld from `taut_mcp`).
+- **Open goals**:
+  - Pin expected executable **SHA-256 content digests** in Canvas manifests (verify before `exec`).
+  - Add an opt-in/default **seccomp-bpf** baseline syscall filter for Taut-native components.
+
+## 4. No Central Server by Default
+*Local-first architecture with no mandatory central server.*
+
+- **Verified today**:
+  - 100% local execution with zero cloud/remote dependencies; direct peer-to-peer `SOCK_SEQPACKET` data channels between components (no data-plane proxy); declarative `.canvas` file makes the entire environment portable.
+- **Open goals**:
+  - Preserve the **no-cloud, local-first** guarantee permanently.
+  - If multi-machine Canvas sync is ever added, design it as peer-to-peer declarative Canvas replication rather than a central control server.
+
+## 5. Resume Where You Left Off
+*Programs should reopen in the exact state they were left in at shutdown.*
+
+- **Verified today**:
+  - Local-Stateful components persist durable state in `TAUT_STATE_DIR` and re-attach across cold restarts; hysteresis freeze/thaw preserves full live RAM state across short idle gaps.
+- **Open goals**:
+  - **Canvas Session Checkpointing**: Persist live Canvas runtime state (`pinned` roots, `wip_limit`, active snapshot refs) on clean shutdown and restore it automatically on restart.
+  - **Graceful `QUIESCE` Protocol**: Send a `QUIESCE` card over `TAUT_CTRL_FD` before `SIGTERM` so Taut-native components flush in-memory state deterministically before exit.
+  - Evaluate optional CRIU checkpoint/restore later for unmodified RAM-stateful processes.
+
+## 6. Hard to Attack
+*Minimize attack surface and contain blast radius at the kernel boundary.*
+
+- **Verified today**:
+  - Zero third-party Rust dependencies (minimal supply-chain attack surface); no listening network ports by default; rootless execution; Landlock FS/TCP/signal/abstract-socket isolation; cgroup v2 OOM and fork-bomb (`pids.max`) containment.
+- **Open goals**:
+  - Combine Landlock + **seccomp-bpf** + **executable digest verification** + **default-deny `pulls`** + optional mount/PID namespace isolation (where host AppArmor permits).
+
+## 7. Designed for AI Collaboration
+*Structured, transactional, bounded, and auditable for human + AI workflows.*
+
+- **Verified today**:
+  - Canonical plain-text `Card` format, Pull-only lifecycle, `taut_mcp` (17 MCP tools including atomic `taut_step` auto-commit/auto-rollback), human-only Andon clear, Kanban `max_pinned` WIP limits, timestamped Kaizen journal, and Lingua Franca deterministic Reactors.
+- **Open goals**:
+  - **Automated Kaizen Replay (`taut replay <journal> --from <seq>`)**: Restore the exact pre-failure snapshot from the journal and deterministically re-run a failed step or Reactor wave with modified inputs/tools.
+
+## 8. Zero Silent Errors
+*Errors must never be swallowed; anomalies must be surfaced loudly with context.*
+
+- **Verified today**:
+  - Andon Cord (`andon_on_crash`, `andon_on_reject`, automatic `OOM → Andon`), `PullRejected` and `WipLimitHit` events in `EVENTS`/`WATCH`/journal, `taut_shim` returns `exit_code` + `stderr` in structured cards, and static Canvas validation rejects invalid manifests upfront.
+- **Open goals**:
+  - **Capture per-node `stderr` ring-buffer** in the supervisor and attach recent `stderr` lines to crash / Andon / `STATUS` diagnostics.
+  - Surface a dedicated **`faults` / `last_error`** section in `STATUS` for any unexpected non-zero exit or rejected operation even when Andon is not pulled.
+  - Audit and eliminate silent `let _ =` drops on supervisor journal/control I/O paths.
+
+## 9. Human-Understandable & Learnable
+*A human must be able to understand, inspect, and learn the whole system without becoming hostage to a black box.*
+
+- **Verified today**:
+  - Small, zero-dependency Rust core (~3,500 LOC across crisp single-purpose modules); human-readable plain-text Canvas files, `Card` messages, and Kaizen journals; explicit cause-and-effect in `STATUS`, `GRAPH`, and `WATCH`.
+- **Open goals**:
+  - Protect a **core simplicity budget** as features grow: keep Taut core small enough for one person to read in an afternoon, pushing complexity out into optional components (`taut_shim`, `taut_mcp`, future UIs) rather than bloating the supervisor.
+  - Add concise interactive learning aids / guided examples (`examples/` + `taut inspect`) so a newcomer understands Pull, Landlock, Transactions, Andon, and Reactors within minutes.

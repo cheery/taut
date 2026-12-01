@@ -47,5 +47,6 @@ Every file in this repository exists for a single purpose (no slack, no duplicat
 - [`AGENTS.md`](AGENTS.md) — Operating standard and session-handoff protocol for contributors/agents.
 - [`KANBAN.md`](KANBAN.md) — Active pull board (WIP limit = 1) and Andon blockers.
 - [`KAIZEN.md`](KAIZEN.md) — Cross-session learning log (verified facts, dead ends, standard updates).
+- [`docs/principles.md`](docs/principles.md) — Founding product principles, honest current status, and Phase 3+ quality goals.
 - [`docs/decisions/`](docs/decisions/README.md) — Architecture Decision Records (ADRs), created only when a real decision is settled.
 - [`docs/origin.md`](docs/origin.md) — Preserved founding note (Finnish).
