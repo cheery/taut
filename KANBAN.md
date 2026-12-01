@@ -12,17 +12,22 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — Phase 1, Phase 2 & Phase 3 complete! All 47/47 tests green.)*
+*(Empty — P4.1 verified! Ready to pull P4.2 next.)*
 
 ---
 
-## Ready (Next Pull)
+## Ready (Next Pull — Phase 4 Roadmap, per [`ADR 0004`](docs/decisions/0004-phase4-daily-driver-and-taut-bundles.md))
 
-*(Empty — ready to plan Phase 4 priorities with the human operator.)*
+- [ ] **P4.2 — `systemd --user` Integration & Daily-Driver Canvas**: Generate/install rootless `systemd --user` service (`Delegate=yes` for automatic `cgroup v2`, `--session`, `--snapshots`, `--log`) plus a real-world developer Canvas & MCP setup guide.
+- [ ] **P4.3 — Calm Live Terminal Dashboard (`taut top`)**: Zero-dependency live terminal view over `STATUS` + `WATCH` showing Running/Frozen/Stopped footprint, WIP slots, Andon state, and recent events without visual noise.
+- [ ] **P4.4 — Content-Addressed Taut Bundles (`taut pack` & `bundle:`)**: Compact, zero-lock-in distro-portable `store/sha256-<hash>/` bundle format (manifest + binary + optional relative libs/assets) integrated with Landlock `ro_path`, SHA-256 verification, and `taut verify`.
+- [ ] **P4.5 — Port/Card Contracts & Stricter `seccomp` Profiles**: Optional declarative port/card schema validation and tighter per-component `seccomp` profiles (`pure` / `baseline`).
 
 ---
 
 ## Done (Verified)
+
+- [x] **P4.1 — Core Modularity Kaizen & `taut inspect <node>`**: Recorded [`ADR 0004`](docs/decisions/0004-phase4-daily-driver-and-taut-bundles.md), split monolithic `src/supervisor.rs` into 4 focused submodules ([`mod.rs`](src/supervisor/mod.rs), [`tx.rs`](src/supervisor/tx.rs), [`reactor.rs`](src/supervisor/reactor.rs), [`control_plane.rs`](src/supervisor/control_plane.rs)), and added `INSPECT <node>` / `taut inspect <node>` / `taut_inspect` surfacing effective Landlock exec/ro/rw paths, `seccomp`, `sha256`, `declared_pulls`, live `inbound_leases` callers, ports/wires, budgets, and recent faults. Verified 48/48 tests including [`tests/p4_1_inspect.rs`](tests/p4_1_inspect.rs).
 
 - [x] **P3.5 — Automated Kaizen Replay (`taut replay`)**: Added Kaizen journal parser, pre-`from_seq` snapshot resolver, automatic Reactor wave extractor & trace comparator (`trace_match: identical | diverged`), and safe-by-default isolated replay engine ([`src/replay.rs`](src/replay.rs), optional `--apply` for live host rewind), wired into `taut replay` CLI and standalone `taut_replay` MCP tool. Verified 47/47 tests including [`tests/p3_5_kaizen_replay.rs`](tests/p3_5_kaizen_replay.rs).
 

@@ -11,9 +11,9 @@ Every principle below is tracked honestly against **what is verified today** and
 - **Verified today**:
   - Landlock ABI 8 confines filesystem writes to explicit `TAUT_STATE_DIR` / `rw_path`, blocks undeclared TCP (`allow_tcp: false`), and scopes signals/abstract Unix sockets.
   - Capability pulls are **default-deny** (`PullPolicy::AllowList([])` unless explicit targets or `pulls: any` are declared); `in:`/`out:` ports and `wire:`s are statically validated against undeclared endpoints and zero-delay cycles.
-  - Live introspection via `STATUS`, `GRAPH`, `FAULTS`, `LOGS`, `SESSION`, `EVENTS`, `WATCH`, and the append-only Kaizen journal.
+  - Live introspection via `STATUS`, `GRAPH`, `INSPECT <node>` (`taut inspect` / `taut_inspect` showing effective Landlock exec/ro/rw paths, seccomp, SHA-256, budgets, leases, ports/wires, and recent faults), `FAULTS`, `LOGS`, `SESSION`, `EVENTS`, `WATCH`, and the append-only Kaizen journal.
 - **Open goals**:
-  - Add lightweight port/card contract validation and a `taut inspect <node>` view showing effective Landlock paths, resource budgets, ports, and recent faults.
+  - Add lightweight port/card contract validation (`P4.5`).
 
 ## 2. Effortless Install Verification
 *Testing whether a program installs and works as expected must be trivial and risk-free.*
@@ -82,10 +82,10 @@ Every principle below is tracked honestly against **what is verified today** and
 *A human must be able to understand, inspect, and learn the whole system without becoming hostage to a black box.*
 
 - **Verified today**:
-  - Small, zero-dependency Rust core (~3,500 LOC across crisp single-purpose modules); human-readable plain-text Canvas files, `Card` messages, and Kaizen journals; explicit cause-and-effect in `STATUS`, `GRAPH`, and `WATCH`.
+  - Modular, zero-dependency Rust core split into crisp single-purpose modules (`supervisor/{mod,tx,reactor,control_plane}`, `canvas`, `landlock`, `seccomp`, `sha256`, `session`, `verify`, `replay`); human-readable plain-text Canvas files, `Card` messages, and Kaizen journals; explicit cause-and-effect in `STATUS`, `GRAPH`, `INSPECT`, and `WATCH`.
 - **Open goals**:
-  - Protect a **core simplicity budget** as features grow: keep Taut core small enough for one person to read in an afternoon, pushing complexity out into optional components (`taut_shim`, `taut_mcp`, future UIs) rather than bloating the supervisor.
-  - Add concise interactive learning aids / guided examples (`examples/` + `taut inspect`) so a newcomer understands Pull, Landlock, Transactions, Andon, and Reactors within minutes.
+  - Protect the **core simplicity budget** as features grow, pushing complexity out into optional components (`taut_shim`, `taut_mcp`, `taut top`).
+  - Add concise interactive learning aids / daily-driver Canvas guide (`P4.2`).
 
 ## 10. Zero Lock-in & Graceful Exit
 *Users must never be trapped inside proprietary formats or opaque storage.*

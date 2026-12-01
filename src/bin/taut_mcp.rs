@@ -127,6 +127,10 @@ fn dispatch_tool(sock: &Path, name: &str, args: Option<&JsonValue>) -> (String, 
     match name {
         "taut_status" => run_ctl(sock, "STATUS"),
         "taut_graph" => run_ctl(sock, "GRAPH"),
+        "taut_inspect" => match req_str(args, "node") {
+            Ok(node) => run_ctl(sock, &format!("INSPECT {node}")),
+            Err(e) => (e, true),
+        },
         "taut_faults" => run_ctl(sock, "FAULTS"),
         "taut_session" => run_ctl(sock, "SESSION"),
         "taut_checkpoint" => run_ctl(sock, "CHECKPOINT"),
@@ -409,6 +413,7 @@ fn tools_manifest_json() -> &'static str {
     r#"[
 {"name":"taut_status","description":"Inspect live Taut Canvas status (backend, Andon halt state, Kanban WIP usage, fault summary, node states, PIDs, memory usage, last errors, and resource limits).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_graph","description":"Inspect the Canvas dependency DAG in Reactor topological order (levels, GC reachability, declared and active capability pulls).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"taut_inspect","description":"Inspect a single Canvas node in detail: lifecycle state, command, pinned SHA-256 digest, effective Landlock ro/rw paths, seccomp mode, declared pulls, active inbound leases, Reactor ports/wires, resource budgets, active tx/snapshot, stderr summary, and recent faults.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Canvas node name to inspect"}},"required":["node"],"additionalProperties":false}},
 {"name":"taut_faults","description":"Inspect recent Canvas faults (crashes, OOM kills, pull rejections, WIP limit hits, and supervisor I/O errors) with captured stderr tails.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_session","description":"Inspect the live Canvas session state (session file path, active pinned roots, wip_limit, and latest snapshot refs).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_checkpoint","description":"Atomically persist the live Canvas session state (pinned roots, wip_limit, snapshot refs) to the configured --session checkpoint file.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
