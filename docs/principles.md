@@ -87,3 +87,35 @@ Every principle below is tracked honestly against **what is verified today** and
 - **Open goals**:
   - Protect a **core simplicity budget** as features grow: keep Taut core small enough for one person to read in an afternoon, pushing complexity out into optional components (`taut_shim`, `taut_mcp`, future UIs) rather than bloating the supervisor.
   - Add concise interactive learning aids / guided examples (`examples/` + `taut inspect`) so a newcomer understands Pull, Landlock, Transactions, Andon, and Reactors within minutes.
+
+## 10. Zero Lock-in & Graceful Exit
+*Users must never be trapped inside proprietary formats or opaque storage.*
+
+- **Verified today**:
+  - Every node's durable state is a plain directory (`state_dir`), Canvases and Kaizen journals are plain UTF-8 text files, and snapshots are ordinary directory trees on disk.
+- **Open goals**:
+  - Preserve plain, inspectable on-disk formats permanently—stopping Taut at any point must leave 100% of user data directly usable on standard Linux.
+
+## 11. Portable Environments (Canvas = Machine)
+*Reproducing or moving an environment should mean moving a declarative Canvas, not hand-configuring a host.*
+
+- **Verified today**:
+  - Declarative `.canvas` files fully describe nodes, ports, wires, Landlock bounds, resource budgets, and WIP limits.
+- **Open goals**:
+  - Pair declarative Canvases with content-addressed tool/artifact descriptors (hashes / immutable bundles) so moving a Canvas across machines reproduces identical behavior without drift.
+
+## 12. Calm Computing & Energy Efficiency
+*Respect human attention and machine energy: zero background noise, zero runaway WIP.*
+
+- **Verified today**:
+  - Demand-driven Pull GC + `cgroup.freeze` hysteresis eliminate idle daemon sprawl; Kanban `max_pinned` prevents concurrent task overload; Andon interrupts only on genuine anomalies.
+- **Open goals**:
+  - Surface concise, low-noise diagnostics and resource/energy visibility (e.g. active vs. frozen vs. stopped footprint) without notification fatigue.
+
+## 13. Risk-Free Experimentation & Cheap Reversibility
+*Upgrading tools, testing prompts/models, or evolving a Canvas should always be one step away from clean reversal.*
+
+- **Verified today**:
+  - Single- and multi-node `TX_BEGIN`/`TX_ROLLBACK`, named `SNAPSHOT`/`RESTORE`, and atomic `taut_step` make state mutations cheap to test and undo.
+- **Open goals**:
+  - Extend one-step reversibility to Canvas graph edits, tool upgrades (`taut verify`), and automated Kaizen replay (`taut replay`) so continuous improvement is effortless in daily use.
