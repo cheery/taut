@@ -6,7 +6,7 @@
 //! - Hysteresis freeze/thaw (`cgroup.freeze` or explicit signal fallback)
 //! - Graceful teardown + `pidfd_open` reaping (zero zombies)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -26,6 +26,11 @@ use crate::linux::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd};
 use crate::snapshot::{SnapshotMeta, SnapshotStore};
 
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(300);
+const MAX_STDERR_LINES: usize = 32;
+const MAX_STDERR_LINE_BYTES: usize = 512;
+const MAX_FAULTS: usize = 64;
+const ANDON_STDERR_TAIL_LINES: usize = 5;
+const MAX_STDERR_DRAIN_CHUNKS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeState {
@@ -74,6 +79,116 @@ pub enum SupervisorEvent {
         inputs: String,
         outputs: String,
     },
+    SupervisorError {
+        context: String,
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaultRecord {
+    pub seq: u64,
+    pub source: String,
+    pub kind: String,
+    pub message: String,
+    pub stderr_tail: Vec<String>,
+}
+
+/// Bounded per-node `stderr` ring-buffer preventing unbounded memory growth while preserving
+/// recent diagnostic lines for `STATUS`, `LOGS`, `FAULTS`, and Andon inspection.
+#[derive(Debug, Default, Clone)]
+struct StderrRing {
+    lines: VecDeque<String>,
+    partial: Vec<u8>,
+    partial_truncated: bool,
+}
+
+impl StderrRing {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.finish_partial();
+            } else if self.partial.len() < MAX_STDERR_LINE_BYTES {
+                self.partial.push(b);
+            } else {
+                self.partial_truncated = true;
+            }
+        }
+    }
+
+    fn flush_partial(&mut self) {
+        if !self.partial.is_empty() {
+            self.finish_partial();
+        }
+    }
+
+    fn finish_partial(&mut self) {
+        while self.partial.last() == Some(&b'\r') {
+            self.partial.pop();
+        }
+        let mut line = String::from_utf8_lossy(&self.partial).into_owned();
+        if self.partial_truncated {
+            line.push_str("...");
+        }
+        self.partial.clear();
+        self.partial_truncated = false;
+        if self.lines.len() >= MAX_STDERR_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+
+    fn partial_as_line(&self) -> Option<String> {
+        if self.partial.is_empty() {
+            return None;
+        }
+        let mut end = self.partial.len();
+        while end > 0 && self.partial[end - 1] == b'\r' {
+            end -= 1;
+        }
+        let mut s = String::from_utf8_lossy(&self.partial[..end]).into_owned();
+        if self.partial_truncated {
+            s.push_str("...");
+        }
+        Some(s)
+    }
+
+    fn all_lines(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.lines.iter().cloned().collect();
+        if let Some(p) = self.partial_as_line() {
+            out.push(p);
+        }
+        out
+    }
+
+    fn tail(&self, n: usize) -> Vec<String> {
+        let all = self.all_lines();
+        let start = all.len().saturating_sub(n);
+        all[start..].to_vec()
+    }
+
+    fn last_line(&self) -> Option<String> {
+        if let Some(p) = self.partial_as_line() {
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        self.lines.iter().rev().find(|l| !l.is_empty()).cloned()
+    }
+
+    fn len(&self) -> usize {
+        self.lines.len() + usize::from(!self.partial.is_empty())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn clear(&mut self) {
+        self.lines.clear();
+        self.partial.clear();
+        self.partial_truncated = false;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +205,7 @@ pub struct AndonState {
     pub source: String,
     pub reason: String,
     pub frozen_nodes: Vec<String>,
+    pub stderr_tail: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +226,9 @@ struct NodeRuntime {
     state: NodeState,
     ctrl_fd: Option<OwnedFd>,
     pidfd: Option<OwnedFd>,
+    stderr_fd: Option<OwnedFd>,
+    stderr_buf: StderrRing,
+    last_error: Option<String>,
     inbound_leases: Vec<Lease>,
     andon_frozen: bool,
 }
@@ -131,6 +250,7 @@ pub struct ReloadSummary {
 enum PollTag {
     Control(usize),
     Pidfd(usize),
+    Stderr(usize),
     Lease(usize, u64),
     ControlListener,
     ControlClient(u64),
@@ -143,7 +263,10 @@ pub struct Supervisor<C: ProcessController> {
     controller: C,
     next_lease_id: u64,
     next_tx_id: u64,
+    next_fault_seq: u64,
     events: Vec<SupervisorEvent>,
+    faults: VecDeque<FaultRecord>,
+    journal_last_error: Option<String>,
     control: Option<ControlServer>,
     journal: Option<Journal>,
     snapshots: Option<SnapshotStore>,
@@ -168,6 +291,9 @@ impl<C: ProcessController> Supervisor<C> {
                 state: NodeState::Stopped,
                 ctrl_fd: None,
                 pidfd: None,
+                stderr_fd: None,
+                stderr_buf: StderrRing::default(),
+                last_error: None,
                 inbound_leases: Vec::new(),
                 andon_frozen: false,
             });
@@ -178,7 +304,10 @@ impl<C: ProcessController> Supervisor<C> {
             controller,
             next_lease_id: 1,
             next_tx_id: 1,
+            next_fault_seq: 1,
             events: Vec::new(),
+            faults: VecDeque::new(),
+            journal_last_error: None,
             control: None,
             journal: None,
             snapshots: None,
@@ -205,12 +334,142 @@ impl<C: ProcessController> Supervisor<C> {
         self.andon.as_ref()
     }
 
+    pub fn faults(&self) -> &VecDeque<FaultRecord> {
+        &self.faults
+    }
+
+    pub fn node_stderr_lines(&self, name: &str) -> io::Result<Vec<String>> {
+        let idx = self.lookup(name)?;
+        Ok(self.nodes[idx].stderr_buf.all_lines())
+    }
+
+    pub fn node_last_error(&self, name: &str) -> Option<&str> {
+        self.index
+            .get(name)
+            .and_then(|&idx| self.nodes[idx].last_error.as_deref())
+    }
+
+    pub fn format_faults_cards(&self) -> String {
+        if self.faults.is_empty() {
+            return "faults: 0".to_string();
+        }
+        self.faults
+            .iter()
+            .map(|f| {
+                let mut lines = vec![
+                    format!("fault: {}", f.seq),
+                    format!("source: {}", f.source),
+                    format!("kind: {}", f.kind),
+                    format!("message: {}", f.message),
+                ];
+                if !f.stderr_tail.is_empty() {
+                    lines.push("stderr_tail:".to_string());
+                    for l in &f.stderr_tail {
+                        lines.push(format!("  {l}"));
+                    }
+                }
+                lines.join("\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    pub fn format_node_logs_card(&self, name: &str) -> io::Result<String> {
+        let idx = self.lookup(name)?;
+        let lines = self.nodes[idx].stderr_buf.all_lines();
+        if lines.is_empty() {
+            Ok(format!("node: {name}\nlines: 0"))
+        } else {
+            Ok(format!(
+                "node: {name}\nlines: {}\n\n{}",
+                lines.len(),
+                lines.join("\n")
+            ))
+        }
+    }
+
+    fn record_fault(
+        &mut self,
+        source: impl Into<String>,
+        kind: impl Into<String>,
+        message: impl Into<String>,
+        stderr_tail: Vec<String>,
+    ) {
+        let source = source.into();
+        let kind = kind.into();
+        let message = message.into();
+        if let Some(&idx) = self.index.get(&source) {
+            self.nodes[idx].last_error = Some(match stderr_tail.last() {
+                Some(line) if !line.is_empty() && !message.contains(line.as_str()) => {
+                    format!("{message} | stderr: {line}")
+                }
+                _ => message.clone(),
+            });
+        }
+        let seq = self.next_fault_seq;
+        self.next_fault_seq += 1;
+        if self.faults.len() >= MAX_FAULTS {
+            self.faults.pop_front();
+        }
+        self.faults.push_back(FaultRecord {
+            seq,
+            source,
+            kind,
+            message,
+            stderr_tail,
+        });
+    }
+
+    fn record_supervisor_io_error(&mut self, context: &str, err: &io::Error) {
+        let msg = format!("{context}: {err}");
+        eprintln!("[taut] ERROR ({context}): {err}");
+        self.record_fault("supervisor", "io_error", msg, Vec::new());
+        self.events.push(SupervisorEvent::SupervisorError {
+            context: context.to_string(),
+            error: err.to_string(),
+        });
+    }
+
+    fn drain_node_stderr(&mut self, idx: usize, max_chunks: usize) {
+        let mut buf = [0u8; 4096];
+        for _ in 0..max_chunks {
+            let Some(fd) = self.nodes[idx].stderr_fd.as_ref().map(|f| f.as_raw_fd()) else {
+                break;
+            };
+            match linux::read_nonblocking(fd, &mut buf) {
+                Ok(Some(0)) => {
+                    self.nodes[idx].stderr_buf.flush_partial();
+                    self.nodes[idx].stderr_fd = None;
+                    break;
+                }
+                Ok(Some(n)) => {
+                    self.nodes[idx].stderr_buf.push_bytes(&buf[..n]);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let name = self.nodes[idx].spec.name.clone();
+                    self.nodes[idx].stderr_buf.flush_partial();
+                    self.nodes[idx].stderr_fd = None;
+                    self.record_supervisor_io_error(&format!("stderr.read({name})"), &e);
+                    break;
+                }
+            }
+        }
+    }
+
     /// Pull the Andon cord: immediately freeze every running node in place and gate new work
     /// until a human/operator inspects and runs `clear_andon()`.
     pub fn pull_andon(&mut self, source: &str, reason: &str) -> io::Result<()> {
         if self.andon.is_some() {
             return Ok(());
         }
+        // Drain triggering node's stderr before freezing so diagnostics are complete.
+        let stderr_tail = if let Some(&src_idx) = self.index.get(source) {
+            self.drain_node_stderr(src_idx, MAX_STDERR_DRAIN_CHUNKS);
+            self.nodes[src_idx].stderr_buf.tail(ANDON_STDERR_TAIL_LINES)
+        } else {
+            Vec::new()
+        };
         let mut frozen_nodes = Vec::new();
         let hold_until = Instant::now() + Duration::from_secs(86_400);
         for node in &mut self.nodes {
@@ -230,6 +489,7 @@ impl<C: ProcessController> Supervisor<C> {
             source: source.to_string(),
             reason: reason.to_string(),
             frozen_nodes: frozen_nodes.clone(),
+            stderr_tail,
         });
         self.events.push(SupervisorEvent::AndonPulled {
             source: source.to_string(),
@@ -291,10 +551,17 @@ impl<C: ProcessController> Supervisor<C> {
                 } else {
                     a.frozen_nodes.join(", ")
                 };
-                format!(
+                let mut out = format!(
                     "andon: halted\nsource: {}\nreason: {}\nfrozen_nodes: {}",
                     a.source, a.reason, frozen
-                )
+                );
+                if !a.stderr_tail.is_empty() {
+                    out.push_str("\nstderr_tail:");
+                    for line in &a.stderr_tail {
+                        out.push_str(&format!("\n  {line}"));
+                    }
+                }
+                out
             }
         }
     }
@@ -318,9 +585,15 @@ impl<C: ProcessController> Supervisor<C> {
 
     /// Attach a persistent append-only Kaizen event journal file.
     pub fn attach_journal(&mut self, path: impl Into<PathBuf>) -> io::Result<()> {
-        let mut journal = Journal::open(path)?;
-        let _ = journal.flush_events(&self.events);
+        let journal = Journal::open(path)?;
+        self.attach_journal_instance(journal)
+    }
+
+    /// Attach an already-constructed `Journal` and flush existing session events.
+    pub fn attach_journal_instance(&mut self, mut journal: Journal) -> io::Result<()> {
+        journal.flush_events(&self.events)?;
         self.journal = Some(journal);
+        self.journal_last_error = None;
         Ok(())
     }
 
@@ -362,8 +635,10 @@ impl<C: ProcessController> Supervisor<C> {
             .unwrap()
             .create(node, &state_dir, label);
 
-        if let Some(pid) = paused_pid {
-            let _ = self.controller.thaw(node, pid);
+        if let Some(pid) = paused_pid
+            && let Err(e) = self.controller.thaw(node, pid)
+        {
+            self.record_supervisor_io_error(&format!("snapshot.thaw({node})"), &e);
         }
 
         let meta = result?;
@@ -516,7 +791,9 @@ impl<C: ProcessController> Supervisor<C> {
 
         // 4. Thaw every paused node regardless of snapshot result.
         for (name, pid) in paused {
-            let _ = self.controller.thaw(&name, pid);
+            if let Err(e) = self.controller.thaw(&name, pid) {
+                self.record_supervisor_io_error(&format!("tx_begin.thaw({name})"), &e);
+            }
         }
         if let Some(e) = snap_err {
             return Err(e);
@@ -636,7 +913,9 @@ impl<C: ProcessController> Supervisor<C> {
         }
 
         for (name, pid) in paused {
-            let _ = self.controller.thaw(&name, pid);
+            if let Err(e) = self.controller.thaw(&name, pid) {
+                self.record_supervisor_io_error(&format!("tx_commit.thaw({name})"), &e);
+            }
         }
         if let Some(e) = snap_err {
             self.active_txs.insert(tx_id, tx);
@@ -723,7 +1002,10 @@ impl<C: ProcessController> Supervisor<C> {
         // 3. Reconcile pinned participating nodes cleanly on the restored states.
         for (idx, was_pinned) in pinned_flags {
             self.nodes[idx].pinned = was_pinned;
-            let _ = self.reconcile_node(idx);
+            if let Err(e) = self.reconcile_node(idx) {
+                let name = self.nodes[idx].spec.name.clone();
+                self.record_supervisor_io_error(&format!("tx_rollback.reconcile({name})"), &e);
+            }
         }
 
         self.broadcast_control_events();
@@ -749,7 +1031,9 @@ impl<C: ProcessController> Supervisor<C> {
             }
             NodeState::Frozen { pid, .. } => {
                 let name = self.nodes[idx].spec.name.clone();
-                let _ = self.controller.thaw(&name, pid);
+                if let Err(e) = self.controller.thaw(&name, pid) {
+                    self.record_supervisor_io_error(&format!("stop.thaw({name})"), &e);
+                }
                 self.start_stopping(idx, pid)?;
             }
             NodeState::Stopping { .. } => {}
@@ -765,7 +1049,11 @@ impl<C: ProcessController> Supervisor<C> {
 
         if let Some(pid) = self.nodes[idx].state.pid() {
             let name = self.nodes[idx].spec.name.clone();
-            let _ = self.controller.kill(&name, pid);
+            if let Err(e) = self.controller.kill(&name, pid)
+                && !is_benign_process_gone(&e)
+            {
+                self.record_supervisor_io_error(&format!("stop.kill({name})"), &e);
+            }
             for _ in 0..50 {
                 if self.reap_node(idx)? {
                     break;
@@ -817,15 +1105,17 @@ impl<C: ProcessController> Supervisor<C> {
         if let Some(limit) = self.wip_limit {
             let current = self.pinned_count();
             if current >= limit {
+                let msg = format!(
+                    "kanban wip limit reached ({current}/{limit}); unpin an existing root first"
+                );
+                self.record_fault(name, "wip_limit", &msg, Vec::new());
                 self.events.push(SupervisorEvent::WipLimitHit {
                     node: name.to_string(),
                     current,
                     limit,
                 });
                 self.broadcast_control_events();
-                return Err(io::Error::other(format!(
-                    "kanban wip limit reached ({current}/{limit}); unpin an existing root first"
-                )));
+                return Err(io::Error::other(msg));
             }
         }
         self.nodes[idx].pinned = true;
@@ -881,6 +1171,9 @@ impl<C: ProcessController> Supervisor<C> {
                     state: NodeState::Stopped,
                     ctrl_fd: None,
                     pidfd: None,
+                    stderr_fd: None,
+                    stderr_buf: StderrRing::default(),
+                    last_error: None,
                     inbound_leases: Vec::new(),
                     andon_frozen: false,
                 });
@@ -918,10 +1211,22 @@ impl<C: ProcessController> Supervisor<C> {
             Some(limit) => format!("wip: {}/{limit}", self.pinned_count()),
             None => format!("wip: {}/unlimited", self.pinned_count()),
         };
-        cards.push(format!(
-            "backend: {}\n{andon_line}\n{wip_line}",
-            self.controller.backend_name()
-        ));
+        let mut header_lines = vec![
+            format!("backend: {}", self.controller.backend_name()),
+            andon_line,
+            wip_line,
+            format!("faults: {}", self.faults.len()),
+        ];
+        if let Some(last) = self.faults.back() {
+            header_lines.push(format!(
+                "last_fault: [{}/{}] {}",
+                last.source, last.kind, last.message
+            ));
+        }
+        if let Some(ref jerr) = self.journal_last_error {
+            header_lines.push(format!("journal_error: {jerr}"));
+        }
+        cards.push(header_lines.join("\n"));
 
         for node in &self.nodes {
             let (state_str, pid_line) = match node.state {
@@ -956,6 +1261,15 @@ impl<C: ProcessController> Supervisor<C> {
             }
             if let Some((tx_id, base_snap)) = self.node_active_tx(&node.spec.name) {
                 lines.push(format!("tx: {tx_id} (base={base_snap})"));
+            }
+            if !node.stderr_buf.is_empty() {
+                lines.push(format!("stderr_lines: {}", node.stderr_buf.len()));
+                if let Some(last_line) = node.stderr_buf.last_line() {
+                    lines.push(format!("last_stderr: {last_line}"));
+                }
+            }
+            if let Some(ref err) = node.last_error {
+                lines.push(format!("last_error: {err}"));
             }
             cards.push(lines.join("\n"));
         }
@@ -1203,7 +1517,13 @@ impl<C: ProcessController> Supervisor<C> {
         // Release temporary reactor leases cleanly so idle reactors enter cgroup.freeze hysteresis.
         for (idx, lease_id, lease_w) in temp_leases {
             drop(lease_w);
-            let _ = self.drop_lease(idx, lease_id);
+            if let Err(e) = self.drop_lease(idx, lease_id) {
+                let name = self.nodes[idx].spec.name.clone();
+                self.record_supervisor_io_error(&format!("reactor.drop_lease({name})"), &e);
+            }
+        }
+        if let Err(ref e) = wave_result {
+            self.record_fault("reactor", "reactor_error", e.to_string(), Vec::new());
         }
         self.broadcast_control_events();
 
@@ -1346,6 +1666,14 @@ impl<C: ProcessController> Supervisor<C> {
                 });
                 tags.push(PollTag::Pidfd(idx));
             }
+            if let Some(ref stderr_fd) = node.stderr_fd {
+                poll_fds.push(PollFd {
+                    fd: stderr_fd.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                tags.push(PollTag::Stderr(idx));
+            }
             for lease in &node.inbound_leases {
                 poll_fds.push(PollFd {
                     fd: lease.read_fd.as_raw_fd(),
@@ -1398,6 +1726,7 @@ impl<C: ProcessController> Supervisor<C> {
         if ready > 0 {
             let mut expired_leases: Vec<(usize, u64)> = Vec::new();
             let mut control_ready: Vec<usize> = Vec::new();
+            let mut stderr_ready: Vec<usize> = Vec::new();
             let mut exited_nodes: Vec<usize> = Vec::new();
             let mut accept_control = false;
             let mut ready_ctl_clients: Vec<u64> = Vec::new();
@@ -1415,6 +1744,11 @@ impl<C: ProcessController> Supervisor<C> {
                     }
                     PollTag::Control(idx) => {
                         control_ready.push(idx);
+                    }
+                    PollTag::Stderr(idx) => {
+                        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                            stderr_ready.push(idx);
+                        }
                     }
                     PollTag::Pidfd(idx) => {
                         if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
@@ -1435,17 +1769,22 @@ impl<C: ProcessController> Supervisor<C> {
                 }
             }
 
-            // 1. Handle capability lease drops first (kernel-GC demand loss).
+            // 1. Drain per-node stderr pipes BEFORE reaping so crash diagnostics never race exit.
+            for idx in stderr_ready {
+                self.drain_node_stderr(idx, MAX_STDERR_DRAIN_CHUNKS);
+            }
+
+            // 2. Handle capability lease drops (kernel-GC demand loss).
             for (idx, lease_id) in expired_leases {
                 self.drop_lease(idx, lease_id)?;
             }
 
-            // 2. Handle control requests (`PULL <target>`) from running nodes.
+            // 3. Handle control requests (`PULL <target>`) from running nodes.
             for idx in control_ready {
                 self.handle_control_message(idx)?;
             }
 
-            // 3. Handle exited processes via pidfd + non-blocking waitpid.
+            // 4. Handle exited processes via pidfd + non-blocking waitpid.
             for idx in exited_nodes {
                 self.reap_node(idx)?;
             }
@@ -1475,10 +1814,32 @@ impl<C: ProcessController> Supervisor<C> {
 
     fn broadcast_control_events(&mut self) {
         if let Some(ref mut journal) = self.journal {
-            let _ = journal.flush_events(&self.events);
+            match journal.flush_events(&self.events) {
+                Ok(_) => {
+                    self.journal_last_error = None;
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    if self.journal_last_error.as_deref() != Some(err_str.as_str()) {
+                        self.journal_last_error = Some(err_str);
+                        self.record_supervisor_io_error("journal.flush", &e);
+                    }
+                }
+            }
         }
         if let Some(ref mut ctl) = self.control {
-            ctl.broadcast_new_events(&self.events);
+            let errs = ctl.broadcast_new_events(&self.events);
+            for (watcher_id, err) in errs {
+                if !matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) {
+                    self.record_supervisor_io_error(
+                        &format!("control.watch_send({watcher_id})"),
+                        &err,
+                    );
+                }
+            }
         }
     }
 
@@ -1486,15 +1847,25 @@ impl<C: ProcessController> Supervisor<C> {
         let Some(fd) = self.control.as_mut().and_then(|c| c.take_pending(conn_id)) else {
             return Ok(());
         };
-        let Ok(Some((bytes, _))) = linux::recv_packet_with_fds(fd.as_raw_fd()) else {
-            return Ok(());
+        let bytes = match linux::recv_packet_with_fds(fd.as_raw_fd()) {
+            Ok(Some((bytes, _))) => bytes,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                self.record_supervisor_io_error("control.recv", &e);
+                self.broadcast_control_events();
+                return Ok(());
+            }
         };
         let raw_cmd = String::from_utf8_lossy(&bytes);
         let cmd = raw_cmd.trim();
 
         if cmd == "WATCH" {
             self.broadcast_control_events();
-            let _ = linux::send_text(fd.as_raw_fd(), "OK watching");
+            if let Err(e) = linux::send_text(fd.as_raw_fd(), "OK watching") {
+                self.record_supervisor_io_error("control.watch_ack", &e);
+                self.broadcast_control_events();
+                return Ok(());
+            }
             let len = self.events.len();
             if let Some(ref mut ctl) = self.control {
                 ctl.add_watcher(fd, len);
@@ -1510,9 +1881,25 @@ impl<C: ProcessController> Supervisor<C> {
         }
 
         let reply = if cmd == "STATUS" {
+            for idx in 0..self.nodes.len() {
+                if self.nodes[idx].stderr_fd.is_some() {
+                    self.drain_node_stderr(idx, MAX_STDERR_DRAIN_CHUNKS);
+                }
+            }
             self.format_status_cards()
         } else if cmd == "GRAPH" {
             self.format_graph_cards()
+        } else if cmd == "FAULTS" {
+            self.format_faults_cards()
+        } else if let Some(node) = cmd.strip_prefix("LOGS ") {
+            let node = node.trim();
+            if let Some(&idx) = self.index.get(node) {
+                self.drain_node_stderr(idx, MAX_STDERR_DRAIN_CHUNKS);
+            }
+            match self.format_node_logs_card(node) {
+                Ok(card) => card,
+                Err(e) => format!("ERR {e}"),
+            }
         } else if cmd == "ANDON" {
             self.format_andon_card()
         } else if let Some(reason) = cmd.strip_prefix("ANDON_PULL ") {
@@ -1678,7 +2065,10 @@ impl<C: ProcessController> Supervisor<C> {
             format!("ERR unknown command '{cmd}'")
         };
 
-        let _ = linux::send_text(fd.as_raw_fd(), &reply);
+        if let Err(e) = linux::send_text(fd.as_raw_fd(), &reply) {
+            self.record_supervisor_io_error("control.reply", &e);
+            self.broadcast_control_events();
+        }
         Ok(())
     }
 
@@ -1695,7 +2085,9 @@ impl<C: ProcessController> Supervisor<C> {
                 }
                 NodeState::Frozen { pid, .. } => {
                     let name = self.nodes[idx].spec.name.clone();
-                    let _ = self.controller.thaw(&name, pid);
+                    if let Err(e) = self.controller.thaw(&name, pid) {
+                        self.record_supervisor_io_error(&format!("shutdown.thaw({name})"), &e);
+                    }
                     self.start_stopping(idx, pid)?;
                 }
                 NodeState::Stopping { .. } | NodeState::Stopped => {}
@@ -1709,8 +2101,14 @@ impl<C: ProcessController> Supervisor<C> {
         for idx in 0..self.nodes.len() {
             if let Some(pid) = self.nodes[idx].state.pid() {
                 let name = self.nodes[idx].spec.name.clone();
-                let _ = self.controller.kill(&name, pid);
-                let _ = self.reap_node(idx);
+                if let Err(e) = self.controller.kill(&name, pid)
+                    && !is_benign_process_gone(&e)
+                {
+                    self.record_supervisor_io_error(&format!("shutdown.kill({name})"), &e);
+                }
+                if let Err(e) = self.reap_node(idx) {
+                    self.record_supervisor_io_error(&format!("shutdown.reap({name})"), &e);
+                }
             }
         }
         self.broadcast_control_events();
@@ -1776,7 +2174,11 @@ impl<C: ProcessController> Supervisor<C> {
         let demand = self.nodes[idx].has_demand();
         match (demand, self.nodes[idx].state) {
             (true, NodeState::Stopped) => {
-                self.spawn_node(idx)?;
+                if let Err(e) = self.spawn_node(idx) {
+                    let name = self.nodes[idx].spec.name.clone();
+                    self.record_fault(&name, "spawn_error", e.to_string(), Vec::new());
+                    return Err(e);
+                }
             }
             (true, NodeState::Frozen { pid, .. }) => {
                 let name = self.nodes[idx].spec.name.clone();
@@ -1787,7 +2189,11 @@ impl<C: ProcessController> Supervisor<C> {
             (true, NodeState::Stopping { pid, .. }) => {
                 // Force-finish stopping old instance, reap it, then spawn fresh.
                 let name = self.nodes[idx].spec.name.clone();
-                let _ = self.controller.kill(&name, pid);
+                if let Err(e) = self.controller.kill(&name, pid)
+                    && !is_benign_process_gone(&e)
+                {
+                    self.record_supervisor_io_error(&format!("reconcile.kill({name})"), &e);
+                }
                 for _ in 0..50 {
                     if self.reap_node(idx)? {
                         break;
@@ -1795,7 +2201,10 @@ impl<C: ProcessController> Supervisor<C> {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 if matches!(self.nodes[idx].state, NodeState::Stopped) {
-                    self.spawn_node(idx)?;
+                    if let Err(e) = self.spawn_node(idx) {
+                        self.record_fault(&name, "spawn_error", e.to_string(), Vec::new());
+                        return Err(e);
+                    }
                 }
             }
             (false, NodeState::Running { pid }) => {
@@ -1820,6 +2229,7 @@ impl<C: ProcessController> Supervisor<C> {
     fn spawn_node(&mut self, idx: usize) -> io::Result<()> {
         let (sup_ctrl, child_ctrl) = linux::seqpacket_pair()?;
         let child_ctrl_raw = child_ctrl.as_raw_fd();
+        let (stderr_r, stderr_w) = linux::stderr_pipe()?;
 
         let spec = &self.nodes[idx].spec;
 
@@ -1851,7 +2261,8 @@ impl<C: ProcessController> Supervisor<C> {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .env(TAUT_CTRL_FD_ENV, child_ctrl_raw.to_string())
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            .stderr(Stdio::from(stderr_w));
         if let Some(ref sd) = resolved_state_dir {
             cmd.env(TAUT_STATE_DIR_ENV, sd);
         }
@@ -1886,6 +2297,9 @@ impl<C: ProcessController> Supervisor<C> {
 
         self.nodes[idx].ctrl_fd = Some(sup_ctrl);
         self.nodes[idx].pidfd = Some(pidfd);
+        self.nodes[idx].stderr_fd = Some(stderr_r);
+        self.nodes[idx].stderr_buf.clear();
+        self.nodes[idx].last_error = None;
         self.nodes[idx].state = NodeState::Running { pid };
         self.events.push(SupervisorEvent::Spawned {
             node: name.clone(),
@@ -1914,10 +2328,17 @@ impl<C: ProcessController> Supervisor<C> {
         Ok(())
     }
 
+    fn send_ctrl_reply(&mut self, fd: std::os::fd::RawFd, context: &str, msg: &str) {
+        if let Err(e) = linux::send_text(fd, msg) {
+            self.record_supervisor_io_error(context, &e);
+        }
+    }
+
     fn handle_control_message(&mut self, from_idx: usize) -> io::Result<()> {
         let Some(ctrl_raw) = self.nodes[from_idx].ctrl_fd.as_ref().map(|f| f.as_raw_fd()) else {
             return Ok(());
         };
+        let from_name = self.nodes[from_idx].spec.name.clone();
         match linux::recv_packet_with_fds(ctrl_raw) {
             Ok(None) => {
                 // Peer closed its control socket cleanly.
@@ -1931,17 +2352,25 @@ impl<C: ProcessController> Supervisor<C> {
                     let target_name = target_name.trim();
                     self.handle_pull_request(from_idx, target_name)
                 } else if let Some(reason) = trimmed.strip_prefix("ANDON ") {
-                    let from_name = self.nodes[from_idx].spec.name.clone();
                     // Reply before freezing the caller so its control call returns cleanly.
-                    let _ = linux::send_text(ctrl_raw, "OK andon pulled");
+                    self.send_ctrl_reply(
+                        ctrl_raw,
+                        &format!("control.node_andon_ack({from_name})"),
+                        "OK andon pulled",
+                    );
                     self.pull_andon(&from_name, reason.trim())
                 } else {
-                    let _ = linux::send_text(ctrl_raw, "ERR unknown command");
+                    self.send_ctrl_reply(
+                        ctrl_raw,
+                        &format!("control.node_unknown_cmd({from_name})"),
+                        "ERR unknown command",
+                    );
                     Ok(())
                 }
             }
-            Err(_) => {
+            Err(e) => {
                 self.nodes[from_idx].ctrl_fd = None;
+                self.record_supervisor_io_error(&format!("control.node_recv({from_name})"), &e);
                 Ok(())
             }
         }
@@ -1956,7 +2385,12 @@ impl<C: ProcessController> Supervisor<C> {
 
         if let Err(e) = self.require_no_andon() {
             let reason = e.to_string();
-            let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
+            self.send_ctrl_reply(
+                from_ctrl,
+                &format!("pull.reply({from_name})"),
+                &format!("ERR {reason}"),
+            );
+            self.record_fault(&from_name, "pull_rejected", &reason, Vec::new());
             self.events.push(SupervisorEvent::PullRejected {
                 from: from_name,
                 to: target_name.to_string(),
@@ -1971,7 +2405,12 @@ impl<C: ProcessController> Supervisor<C> {
         {
             let reason =
                 format!("pull denied by manifest: {from_name} may not pull {target_name}");
-            let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
+            self.send_ctrl_reply(
+                from_ctrl,
+                &format!("pull.reply({from_name})"),
+                &format!("ERR {reason}"),
+            );
+            self.record_fault(&from_name, "pull_rejected", &reason, Vec::new());
             self.events.push(SupervisorEvent::PullRejected {
                 from: from_name.clone(),
                 to: target_name.to_string(),
@@ -1985,7 +2424,12 @@ impl<C: ProcessController> Supervisor<C> {
 
         let Some(&target_idx) = self.index.get(target_name) else {
             let reason = format!("unknown node {target_name}");
-            let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
+            self.send_ctrl_reply(
+                from_ctrl,
+                &format!("pull.reply({from_name})"),
+                &format!("ERR {reason}"),
+            );
+            self.record_fault(&from_name, "pull_rejected", &reason, Vec::new());
             self.events.push(SupervisorEvent::PullRejected {
                 from: from_name.clone(),
                 to: target_name.to_string(),
@@ -2000,7 +2444,12 @@ impl<C: ProcessController> Supervisor<C> {
         // 2. Runtime DAG cycle guard: prevent refcount GC deadlocks (A -> B -> ... -> A).
         if let Some(cycle_path) = self.detect_runtime_cycle(from_idx, target_idx) {
             let reason = format!("cycle detected: {}", cycle_path.join(" -> "));
-            let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
+            self.send_ctrl_reply(
+                from_ctrl,
+                &format!("pull.reply({from_name})"),
+                &format!("ERR {reason}"),
+            );
+            self.record_fault(&from_name, "pull_rejected", &reason, Vec::new());
             self.events.push(SupervisorEvent::PullRejected {
                 from: from_name.clone(),
                 to: target_name.to_string(),
@@ -2030,7 +2479,11 @@ impl<C: ProcessController> Supervisor<C> {
             self.nodes[target_idx]
                 .inbound_leases
                 .retain(|l| l.id != lease_id);
-            let _ = linux::send_text(from_ctrl, &format!("ERR failed to start {to_name}: {e}"));
+            self.send_ctrl_reply(
+                from_ctrl,
+                &format!("pull.reply({from_name})"),
+                &format!("ERR failed to start {to_name}: {e}"),
+            );
             return Ok(());
         }
 
@@ -2040,7 +2493,11 @@ impl<C: ProcessController> Supervisor<C> {
                 self.nodes[target_idx]
                     .inbound_leases
                     .retain(|l| l.id != lease_id);
-                let _ = linux::send_text(from_ctrl, &format!("ERR {to_name} control unavailable"));
+                self.send_ctrl_reply(
+                    from_ctrl,
+                    &format!("pull.reply({from_name})"),
+                    &format!("ERR {to_name} control unavailable"),
+                );
                 return Ok(());
             }
         };
@@ -2054,23 +2511,31 @@ impl<C: ProcessController> Supervisor<C> {
             self.nodes[target_idx]
                 .inbound_leases
                 .retain(|l| l.id != lease_id);
-            let _ = self.reconcile_node(target_idx);
-            let _ = linux::send_text(from_ctrl, &format!("ERR accept failed: {e}"));
+            if let Err(re) = self.reconcile_node(target_idx) {
+                self.record_supervisor_io_error(&format!("pull.rollback_reconcile({to_name})"), &re);
+            }
+            self.record_supervisor_io_error(&format!("pull.accept({to_name})"), &e);
+            self.send_ctrl_reply(
+                from_ctrl,
+                &format!("pull.reply({from_name})"),
+                &format!("ERR accept failed: {e}"),
+            );
             return Ok(());
         }
 
         // Deliver client end of direct data channel + exclusive lease write fd to requester A.
-        if linux::send_packet_with_fds(
+        if let Err(e) = linux::send_packet_with_fds(
             from_ctrl,
             format!("GRANT {to_name}").as_bytes(),
             &[data_a.as_raw_fd(), lease_w.as_raw_fd()],
-        )
-        .is_err()
-        {
+        ) {
             self.nodes[target_idx]
                 .inbound_leases
                 .retain(|l| l.id != lease_id);
-            let _ = self.reconcile_node(target_idx);
+            if let Err(re) = self.reconcile_node(target_idx) {
+                self.record_supervisor_io_error(&format!("pull.rollback_reconcile({to_name})"), &re);
+            }
+            self.record_supervisor_io_error(&format!("pull.grant({from_name})"), &e);
             return Ok(());
         }
 
@@ -2096,7 +2561,8 @@ impl<C: ProcessController> Supervisor<C> {
     ) -> io::Result<()> {
         if let Err(e) = self.require_no_andon() {
             let reason = e.to_string();
-            let _ = linux::send_text(client_fd, &format!("ERR {reason}"));
+            self.send_ctrl_reply(client_fd, "external_pull.reply", &format!("ERR {reason}"));
+            self.record_fault("external", "pull_rejected", &reason, Vec::new());
             self.events.push(SupervisorEvent::PullRejected {
                 from: "external".to_string(),
                 to: target_name.to_string(),
@@ -2107,7 +2573,8 @@ impl<C: ProcessController> Supervisor<C> {
 
         let Some(&target_idx) = self.index.get(target_name) else {
             let reason = format!("unknown node {target_name}");
-            let _ = linux::send_text(client_fd, &format!("ERR {reason}"));
+            self.send_ctrl_reply(client_fd, "external_pull.reply", &format!("ERR {reason}"));
+            self.record_fault("external", "pull_rejected", &reason, Vec::new());
             self.events.push(SupervisorEvent::PullRejected {
                 from: "external".to_string(),
                 to: target_name.to_string(),
@@ -2133,7 +2600,11 @@ impl<C: ProcessController> Supervisor<C> {
             self.nodes[target_idx]
                 .inbound_leases
                 .retain(|l| l.id != lease_id);
-            let _ = linux::send_text(client_fd, &format!("ERR failed to start {to_name}: {e}"));
+            self.send_ctrl_reply(
+                client_fd,
+                "external_pull.reply",
+                &format!("ERR failed to start {to_name}: {e}"),
+            );
             return Ok(());
         }
 
@@ -2143,7 +2614,11 @@ impl<C: ProcessController> Supervisor<C> {
                 self.nodes[target_idx]
                     .inbound_leases
                     .retain(|l| l.id != lease_id);
-                let _ = linux::send_text(client_fd, &format!("ERR {to_name} control unavailable"));
+                self.send_ctrl_reply(
+                    client_fd,
+                    "external_pull.reply",
+                    &format!("ERR {to_name} control unavailable"),
+                );
                 return Ok(());
             }
         };
@@ -2156,22 +2631,36 @@ impl<C: ProcessController> Supervisor<C> {
             self.nodes[target_idx]
                 .inbound_leases
                 .retain(|l| l.id != lease_id);
-            let _ = self.reconcile_node(target_idx);
-            let _ = linux::send_text(client_fd, &format!("ERR accept failed: {e}"));
+            if let Err(re) = self.reconcile_node(target_idx) {
+                self.record_supervisor_io_error(
+                    &format!("external_pull.rollback_reconcile({to_name})"),
+                    &re,
+                );
+            }
+            self.record_supervisor_io_error(&format!("external_pull.accept({to_name})"), &e);
+            self.send_ctrl_reply(
+                client_fd,
+                "external_pull.reply",
+                &format!("ERR accept failed: {e}"),
+            );
             return Ok(());
         }
 
-        if linux::send_packet_with_fds(
+        if let Err(e) = linux::send_packet_with_fds(
             client_fd,
             format!("GRANT {to_name}").as_bytes(),
             &[data_a.as_raw_fd(), lease_w.as_raw_fd()],
-        )
-        .is_err()
-        {
+        ) {
             self.nodes[target_idx]
                 .inbound_leases
                 .retain(|l| l.id != lease_id);
-            let _ = self.reconcile_node(target_idx);
+            if let Err(re) = self.reconcile_node(target_idx) {
+                self.record_supervisor_io_error(
+                    &format!("external_pull.rollback_reconcile({to_name})"),
+                    &re,
+                );
+            }
+            self.record_supervisor_io_error("external_pull.grant", &e);
             return Ok(());
         }
 
@@ -2244,12 +2733,17 @@ impl<C: ProcessController> Supervisor<C> {
         let was_stopping = matches!(self.nodes[idx].state, NodeState::Stopping { .. });
         match linux::try_reap(pid) {
             Ok(Some(status)) => {
+                // Drain any final stderr bytes written immediately before exit!
+                self.drain_node_stderr(idx, 256);
+                self.nodes[idx].stderr_buf.flush_partial();
+                self.nodes[idx].stderr_fd = None;
+
                 let name = self.nodes[idx].spec.name.clone();
                 let memory_max = self.nodes[idx].spec.limits.memory_max;
                 // Check cgroup memory.events BEFORE cleanup removes the node's cgroup dir!
                 let oom_killed = self.controller.check_oom_killed(&name);
-                let trigger_crash_andon =
-                    !was_stopping && status != 0 && self.nodes[idx].spec.andon_on_crash;
+                let unexpected_crash = !was_stopping && status != 0;
+                let trigger_crash_andon = unexpected_crash && self.nodes[idx].spec.andon_on_crash;
 
                 self.nodes[idx].ctrl_fd = None;
                 self.nodes[idx].pidfd = None;
@@ -2257,7 +2751,11 @@ impl<C: ProcessController> Supervisor<C> {
                 self.nodes[idx].andon_frozen = false;
                 // Unpin on unexpected crash so we don't spin-loop restarting (Andon principle).
                 self.nodes[idx].pinned = false;
-                let _ = self.controller.cleanup(&name);
+                if let Err(e) = self.controller.cleanup(&name)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    self.record_supervisor_io_error(&format!("reap.cleanup({name})"), &e);
+                }
 
                 if oom_killed {
                     self.events.push(SupervisorEvent::OomKilled {
@@ -2272,33 +2770,58 @@ impl<C: ProcessController> Supervisor<C> {
                     status,
                 });
 
+                let stderr_tail = self.nodes[idx].stderr_buf.tail(ANDON_STDERR_TAIL_LINES);
                 if oom_killed {
                     let msg = match memory_max {
                         Some(bytes) => format!("cgroup OOM kill (memory_max={bytes})"),
                         None => "cgroup OOM kill".to_string(),
                     };
-                    let _ = self.pull_andon(&name, &msg);
-                } else if trigger_crash_andon {
-                    let _ = self.pull_andon(
-                        &name,
-                        &format!("unexpected crash (wait_status={status})"),
-                    );
+                    self.record_fault(&name, "oom", &msg, stderr_tail);
+                    if let Err(e) = self.pull_andon(&name, &msg) {
+                        self.record_supervisor_io_error(&format!("reap.andon({name})"), &e);
+                    }
+                } else if unexpected_crash {
+                    let status_desc = linux::format_wait_status(status);
+                    let crash_msg = format!("unexpected crash ({status_desc})");
+                    self.record_fault(&name, "crash", &crash_msg, stderr_tail.clone());
+                    if trigger_crash_andon {
+                        let andon_reason = match stderr_tail.last() {
+                            Some(line) if !line.is_empty() => {
+                                format!("{crash_msg} | stderr: {line}")
+                            }
+                            _ => crash_msg,
+                        };
+                        if let Err(e) = self.pull_andon(&name, &andon_reason) {
+                            self.record_supervisor_io_error(&format!("reap.andon({name})"), &e);
+                        }
+                    }
                 }
                 Ok(true)
             }
             Ok(None) => Ok(false),
             Err(e) if e.raw_os_error() == Some(10) => {
                 // ECHILD: already reaped
+                self.drain_node_stderr(idx, 256);
+                self.nodes[idx].stderr_buf.flush_partial();
+                self.nodes[idx].stderr_fd = None;
                 let name = self.nodes[idx].spec.name.clone();
                 self.nodes[idx].ctrl_fd = None;
                 self.nodes[idx].pidfd = None;
                 self.nodes[idx].state = NodeState::Stopped;
-                let _ = self.controller.cleanup(&name);
+                if let Err(ce) = self.controller.cleanup(&name)
+                    && ce.kind() != io::ErrorKind::NotFound
+                {
+                    self.record_supervisor_io_error(&format!("reap.cleanup({name})"), &ce);
+                }
                 Ok(true)
             }
             Err(e) => Err(e),
         }
     }
+}
+
+fn is_benign_process_gone(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(3) || err.kind() == io::ErrorKind::NotFound
 }
 
 impl<C: ProcessController> Drop for Supervisor<C> {
@@ -2386,4 +2909,80 @@ fn dfs_find_target(
         path.pop();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::freezer::SignalGroupController;
+    use std::fs::File;
+
+    #[test]
+    fn stderr_ring_bounds_lines_and_truncates_oversized_lines() {
+        let mut ring = StderrRing::default();
+        for i in 0..(MAX_STDERR_LINES + 10) {
+            ring.push_bytes(format!("line-{i}\r\n").as_bytes());
+        }
+        let all = ring.all_lines();
+        assert_eq!(all.len(), MAX_STDERR_LINES);
+        assert_eq!(all[0], "line-10");
+        assert_eq!(all.last().unwrap(), &format!("line-{}", MAX_STDERR_LINES + 9));
+
+        // Partial line without newline is immediately observable in tail/last_line.
+        let huge = "x".repeat(MAX_STDERR_LINE_BYTES + 120);
+        ring.push_bytes(huge.as_bytes());
+        let last = ring.last_line().expect("partial line visible");
+        assert!(last.ends_with("..."), "oversized line must be truncated");
+        assert_eq!(last.len(), MAX_STDERR_LINE_BYTES + 3);
+    }
+
+    #[test]
+    fn journal_flush_error_is_surfaced_without_silent_drop_or_spam() {
+        let tmp = std::env::temp_dir().join(format!(
+            "taut-sup-journal-err-{}.log",
+            std::process::id()
+        ));
+        fs::write(&tmp, "").expect("seed file");
+        // Open strictly READ-ONLY so any write inside Journal::flush_events fails with EBADF.
+        let ro_file = File::open(&tmp).expect("open read-only");
+        let journal = Journal::from_file(&tmp, ro_file);
+
+        let canvas = Canvas::parse("canvas:\nmax_pinned: 0\n\nnode: a\ncmd: /bin/true\n")
+            .expect("parse canvas");
+        let mut sup = Supervisor::new(canvas, SignalGroupController);
+        // No events yet -> initial attach flush writes 0 bytes and succeeds.
+        sup.attach_journal_instance(journal).expect("attach ro journal");
+
+        // Trigger a WIP limit event -> broadcast_control_events attempts to flush to the read-only fd.
+        assert!(sup.pin("a").is_err());
+
+        // Second broadcast with the same persistent error must NOT spam duplicate SupervisorError events.
+        sup.broadcast_control_events();
+
+        let sup_errs: Vec<_> = sup
+            .events()
+            .iter()
+            .filter(|e| matches!(e, SupervisorEvent::SupervisorError { context, .. } if context == "journal.flush"))
+            .collect();
+        assert_eq!(
+            sup_errs.len(),
+            1,
+            "expected exactly 1 deduplicated journal.flush SupervisorError, got {:?}",
+            sup.events()
+        );
+
+        assert!(
+            sup.faults()
+                .iter()
+                .any(|f| f.source == "supervisor" && f.kind == "io_error" && f.message.contains("journal.flush")),
+            "expected supervisor io_error fault, got {:?}",
+            sup.faults()
+        );
+
+        let status = sup.format_status_cards();
+        assert!(status.contains("journal_error:"), "{status}");
+        assert!(status.contains("last_fault: [supervisor/io_error]"), "{status}");
+
+        let _ = fs::remove_file(&tmp);
+    }
 }

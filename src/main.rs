@@ -59,6 +59,11 @@ fn main() -> io::Result<()> {
         }
         Some("status") => run_simple_cmd(&args[2..], "STATUS"),
         Some("graph") => run_simple_cmd(&args[2..], "GRAPH"),
+        Some("faults") => run_simple_cmd(&args[2..], "FAULTS"),
+        Some("logs") => {
+            let node = require_arg(&args, 2, "taut logs <node> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("LOGS {node}"))
+        }
         Some("wip") => {
             let val = require_arg(&args, 2, "taut wip <n|unlimited> [--sock <path>]")?;
             run_simple_cmd(&args[3..], &format!("WIP {val}"))
@@ -198,7 +203,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
-    eprintln!("  taut status | graph | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
+    eprintln!("  taut status | graph | faults | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
     eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");

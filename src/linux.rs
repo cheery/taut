@@ -18,6 +18,7 @@ pub const AF_UNIX: i32 = 1;
 pub const SOCK_SEQPACKET: i32 = 5;
 pub const SOCK_NONBLOCK: i32 = 0o4000;
 pub const SOCK_CLOEXEC: i32 = 0o2000000;
+pub const O_NONBLOCK: i32 = 0o4000;
 pub const O_CLOEXEC: i32 = 0o2000000;
 
 pub const SOL_SOCKET: i32 = 1;
@@ -27,6 +28,8 @@ pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 
 pub const F_GETFD: i32 = 1;
 pub const F_SETFD: i32 = 2;
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
 pub const FD_CLOEXEC: i32 = 1;
 
 pub const POLLIN: i16 = 0x0001;
@@ -108,6 +111,7 @@ unsafe extern "C" {
     fn connect(fd: i32, addr: *const SockAddrUn, addrlen: u32) -> i32;
     fn socketpair(domain: i32, ty: i32, protocol: i32, sv: *mut i32) -> i32;
     fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
     fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
     fn recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
@@ -184,7 +188,7 @@ pub fn seqpacket_bind(path: &Path) -> io::Result<OwnedFd> {
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     let rc = unsafe { listen(fd.as_raw_fd(), 64) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
@@ -250,6 +254,54 @@ pub fn lease_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Create an `O_CLOEXEC` pipe `(read_end, write_end)` for capturing child `stderr`.
+/// The supervisor's `read_end` is marked `O_NONBLOCK` so draining never stalls the event loop,
+/// while the child's `write_end` remains blocking like standard Unix `stderr`.
+pub fn stderr_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (read_end, write_end) = lease_pipe()?;
+    let flags = unsafe { fcntl(read_end.as_raw_fd(), F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { fcntl(read_end.as_raw_fd(), F_SETFL, flags | O_NONBLOCK) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((read_end, write_end))
+}
+
+/// Perform a non-blocking read from `fd`.
+/// - `Ok(Some(n))` with `n > 0`: read `n` bytes
+/// - `Ok(Some(0))`: EOF (writer closed)
+/// - `Ok(None)`: `EAGAIN` / `EWOULDBLOCK` (no bytes currently available)
+pub fn read_nonblocking(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    loop {
+        let rc = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        return Ok(Some(rc as usize));
+    }
+}
+
+/// Format a Linux `waitpid` status word into a concise human-readable reason.
+pub fn format_wait_status(status: i32) -> String {
+    let sig = status & 0x7f;
+    if sig == 0 {
+        let code = (status >> 8) & 0xff;
+        format!("exit_code={code} (wait_status={status})")
+    } else {
+        format!("signal={sig} (wait_status={status})")
+    }
 }
 
 /// Open a race-free `pidfd` for a process.

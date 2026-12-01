@@ -12,13 +12,12 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — Phase 1 & Phase 2 complete! All 32/32 tests green.)*
+*(Empty — P3.1 verified! Ready to pull P3.2 next.)*
 
 ---
 
 ## Ready (Next Pull — Phase 3 Candidates, aligned with [`docs/principles.md`](docs/principles.md))
 
-- [ ] **P3.1 — Zero Silent Errors (Node `stderr` Capture & Fault Surfacing)**: Capture per-node `stderr` ring-buffers in the supervisor, surface `last_error` / recent faults in `STATUS` and Andon diagnostics, and eliminate silent journal/control I/O error drops.
 - [ ] **P3.2 — Canvas Session Resume & `QUIESCE` Protocol**: Persist live Canvas runtime state (`pinned` roots, `wip_limit`, snapshot refs) across daemon restarts and send a clean `QUIESCE` card before `SIGTERM` so components reopen exactly where they left off.
 - [ ] **P3.3 — Effortless Install Verification (`taut verify`)**: Disposable sandboxed dry-run install/launch + contract smoke test inside a temporary `state_dir`, Landlock domain, and cgroup budget with zero host residue.
 - [ ] **P3.4 — Security Hardening (Default-Deny `pulls`, SHA-256 Binary Pinning, seccomp-bpf)**: Tighten default manifest confinement and executable integrity checks.
@@ -27,6 +26,8 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 ---
 
 ## Done (Verified)
+
+- [x] **P3.1 — Zero Silent Errors (Node `stderr` Capture & Fault Surfacing)**: Added non-blocking per-node `stderr` pipe capture into bounded [`StderrRing`](src/supervisor.rs) (`32 lines × 512B`), structured [`FaultRecord`](src/supervisor.rs) tracking (`crash`, `oom`, `pull_rejected`, `wip_limit`, `spawn_error`, `reactor_error`, `io_error`), `STATUS`/`ANDON` fault & `stderr_tail` surfacing, `FAULTS`/`LOGS <node>` control/CLI/MCP commands (`taut faults`, `taut logs`, `taut_faults`, `taut_logs`), and eliminated silent journal/control/controller I/O drops (with deduplicated `SupervisorError` surfacing). Verified 35/35 tests including [`tests/p3_1_zero_silent_errors.rs`](tests/p3_1_zero_silent_errors.rs).
 
 - [x] **P2.5 — Lingua Franca Reactor Ports & Logical Time (Track C)**: Added canonical [`Card`](src/card.rs) + superdense `LogicalTag (t, m)`, declarative `in:`/`out:` ports & `wire:` connections (`after <dt>` delayed feedback + static zero-delay causality cycle rejection), level-synchronized parallel multi-process Reactor coordinator (`REACT` / `taut react` / `taut_react`), and 4-process diamond demo ([`examples/diamond.canvas`](examples/diamond.canvas)). Verified 32/32 tests including [`tests/p2_5_reactor_diamond.rs`](tests/p2_5_reactor_diamond.rs).
 - [x] **P2.4 — Multi-Node Atomic Transactions (Subgraph TX)**: Replaced single-node tx map with coordinated `ActiveGroupTx` (`tx_begin_group`, `tx_begin_subgraph`, `tx_commit_group`, `tx_rollback_group`) using simultaneous cross-node freeze cuts, disjointness WIP=1 guards, and shared `tx_id` journaling across CLI + `taut_mcp`. Verified 29/29 tests including [`tests/p2_4_multi_node_tx.rs`](tests/p2_4_multi_node_tx.rs).

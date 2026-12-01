@@ -132,3 +132,12 @@ Append-only record of verified learnings, invalidated assumptions, environment f
 
 - **What we did**: Captured the user's 8 core environment expectations in [`docs/principles.md`](docs/principles.md) with an honest gap audit against Phase 1–2 reality, linked from [`README.md`](README.md), and translated the concrete gaps into prioritized Phase 3 candidates (`P3.1`–`P3.5`) in [`KANBAN.md`](KANBAN.md).
 - **Honest self-audit highlights**: Strongest today on AI-native workflows (`taut_mcp`, `taut_step`, cards), Landlock/cgroup confinement, and local-first design; biggest real gaps to tackle in Phase 3 are zero-silent-errors (`stderr` ring-buffer & `last_error` surfacing), Canvas session resume + `QUIESCE`, effortless `taut verify` install testing, and default-deny `pulls` / binary hash pinning / seccomp-bpf.
+
+## 2026-12-01 — Session 2: P3.1 Verified (Zero Silent Errors & Node `stderr` Capture)
+
+- **What we built**: Non-blocking per-node `stderr` pipe (`O_NONBLOCK` read end in supervisor, blocking write end in child via `linux::stderr_pipe`), bounded `StderrRing` (32 lines × 512 bytes), structured `FaultRecord` ring (64 entries), `SupervisorEvent::SupervisorError`, `FAULTS` / `LOGS <node>` commands across supervisor, CLI (`taut faults`, `taut logs`), and `taut_mcp` (`taut_faults`, `taut_logs`), plus full `STATUS` (`faults`, `last_fault`, `journal_error`, `stderr_lines`, `last_stderr`, `last_error`) and `ANDON` (`stderr_tail`) diagnostics.
+- **Key Poka-Yoke details verified**:
+  - **No `pidfd` vs. `stderr` exit race**: Draining `stderr` pipes *before* `reap_node()` in `step()` AND doing a full non-blocking drain inside `reap_node()` guarantees instant crash-on-startup stderr lines are always captured before constructing crash/Andon diagnostics.
+  - **No journal-error spam loop**: Eliminated silent `let _ =` drops on journal flush, control socket send/recv, `chmod 0600`, and controller thaw/cleanup paths; persistent `journal.flush` failures record a single deduplicated `SupervisorError` + `journal_error:` in `STATUS` instead of looping every `poll()` tick.
+  - **Non-Andon faults stay loud**: Unexpected non-zero exits with `andon_on_crash: false` still populate `node.last_error`, `FAULTS`, and `STATUS` (`faults: N`, `last_fault: ...`) alongside decoded `exit_code`/`signal`.
+- **Test suite**: 35/35 passing (16 unit + 19 real-process integration tests including [`tests/p3_1_zero_silent_errors.rs`](tests/p3_1_zero_silent_errors.rs)), 0 external crates, 0 compiler warnings.

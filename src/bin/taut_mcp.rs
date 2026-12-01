@@ -123,6 +123,11 @@ fn dispatch_tool(sock: &Path, name: &str, args: Option<&JsonValue>) -> (String, 
     match name {
         "taut_status" => run_ctl(sock, "STATUS"),
         "taut_graph" => run_ctl(sock, "GRAPH"),
+        "taut_faults" => run_ctl(sock, "FAULTS"),
+        "taut_logs" => match req_str(args, "node") {
+            Ok(node) => run_ctl(sock, &format!("LOGS {node}")),
+            Err(e) => (e, true),
+        },
         "taut_events" => run_ctl(sock, "EVENTS"),
         "taut_andon" => run_ctl(sock, "ANDON"),
         "taut_andon_pull" => match req_str(args, "reason") {
@@ -291,8 +296,10 @@ fn is_failure_card(reply: &str) -> bool {
 
 fn tools_manifest_json() -> &'static str {
     r#"[
-{"name":"taut_status","description":"Inspect live Taut Canvas status (backend, Andon halt state, Kanban WIP usage, node states, PIDs, memory usage, and resource limits).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"taut_status","description":"Inspect live Taut Canvas status (backend, Andon halt state, Kanban WIP usage, fault summary, node states, PIDs, memory usage, last errors, and resource limits).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_graph","description":"Inspect the Canvas dependency DAG in Reactor topological order (levels, GC reachability, declared and active capability pulls).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"taut_faults","description":"Inspect recent Canvas faults (crashes, OOM kills, pull rejections, WIP limit hits, and supervisor I/O errors) with captured stderr tails.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"taut_logs","description":"Read the captured per-node stderr ring-buffer from the Taut supervisor.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Canvas node name"}},"required":["node"],"additionalProperties":false}},
 {"name":"taut_call","description":"Pull a capability handle to a Canvas node on demand, send one text card directly over SOCK_SEQPACKET, return its response card, and release the lease.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Target Canvas node name"},"card":{"type":"string","description":"Request card text (e.g. shell command for a taut_shim exec node)"}},"required":["node","card"],"additionalProperties":false}},
 {"name":"taut_react","description":"Execute a deterministic Lingua Franca Reactor wave across wired Canvas nodes at logical tag (t,m).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"Arguments for REACT, e.g. '0,0 until=10 source.x=10'"}},"required":["spec"],"additionalProperties":false}},
 {"name":"taut_step","description":"Execute an atomic Poka-Yoke step on a Local-Stateful Canvas node: automatically runs TX_BEGIN, calls the node inside its Landlock + cgroup sandbox, and either commits on success (commit_on_ok=true) or automatically rolls back state on any failure.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Local-Stateful Canvas node name"},"card":{"type":"string","description":"Request card text to execute"},"commit_on_ok":{"type":"boolean","description":"Commit transaction on success (default true; false runs as dry-run and rolls back)"}},"required":["node","card"],"additionalProperties":false}},

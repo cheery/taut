@@ -72,6 +72,9 @@ fn main() -> io::Result<()> {
         }
         "crash" => {
             let code: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(42);
+            for line in args.iter().skip(3) {
+                eprintln!("{line}");
+            }
             std::process::exit(code);
         }
         "alloc-mb" => {
@@ -190,6 +193,9 @@ fn run_stateful_service(client: TautClient) -> io::Result<()> {
                             Ok(s) => format!("OK len={}", s.len()),
                             Err(e) => format!("DENIED errno={}", e.raw_os_error().unwrap_or(-1)),
                         }
+                    } else if let Some(msg) = cmd.strip_prefix("stderr ") {
+                        eprintln!("{}", msg.trim());
+                        "OK logged".to_string()
                     } else if let Some(addr) = cmd.strip_prefix("try-tcp ") {
                         match TcpStream::connect(addr.trim()) {
                             Ok(_) => "OK".to_string(),

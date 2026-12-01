@@ -28,12 +28,17 @@ impl Journal {
             fs::create_dir_all(parent)?;
         }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        Ok(Self {
-            path,
+        Ok(Self::from_file(path, file))
+    }
+
+    /// Construct a journal backed by an already-opened `File` handle.
+    pub fn from_file(path: impl Into<PathBuf>, file: File) -> Self {
+        Self {
+            path: path.into(),
             file,
             started_at: Instant::now(),
             written: 0,
-        })
+        }
     }
 
     pub fn path(&self) -> &Path {

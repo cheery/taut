@@ -73,11 +73,12 @@ Every principle below is tracked honestly against **what is verified today** and
 *Errors must never be swallowed; anomalies must be surfaced loudly with context.*
 
 - **Verified today**:
-  - Andon Cord (`andon_on_crash`, `andon_on_reject`, automatic `OOM → Andon`), `PullRejected` and `WipLimitHit` events in `EVENTS`/`WATCH`/journal, `taut_shim` returns `exit_code` + `stderr` in structured cards, and static Canvas validation rejects invalid manifests upfront.
+  - Per-node non-blocking `stderr` ring-buffer capture (`StderrRing`, 32 lines × 512 bytes) drained deterministically before reaping, inspectable via `taut logs <node>` / `taut_logs` and embedded into `ANDON` (`stderr_tail:`) and `FAULTS` diagnostics.
+  - Structured `FaultRecord` tracking and loud `STATUS` surfacing (`faults`, `last_fault`, `journal_error`, per-node `last_error` and `last_stderr`) for unexpected crashes (even when `andon_on_crash: false`), OOM kills, pull rejections, WIP limit hits, spawn/reactor errors, and supervisor I/O failures.
+  - Audited and eliminated silent `let _ =` drops on supervisor journal, control socket, `chmod 0600`, and controller paths (deduplicated `SupervisorError` surfacing).
+  - Andon Cord (`andon_on_crash`, `andon_on_reject`, automatic `OOM → Andon`), `taut_shim` structured `exit_code` + `stderr` cards, and static Canvas validation.
 - **Open goals**:
-  - **Capture per-node `stderr` ring-buffer** in the supervisor and attach recent `stderr` lines to crash / Andon / `STATUS` diagnostics.
-  - Surface a dedicated **`faults` / `last_error`** section in `STATUS` for any unexpected non-zero exit or rejected operation even when Andon is not pulled.
-  - Audit and eliminate silent `let _ =` drops on supervisor journal/control I/O paths.
+  - Extend structured fault/diagnostics summaries into `taut inspect <node>` and `taut verify` reports.
 
 ## 9. Human-Understandable & Learnable
 *A human must be able to understand, inspect, and learn the whole system without becoming hostage to a black box.*

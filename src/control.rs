@@ -158,6 +158,9 @@ pub fn format_event_card(seq: usize, ev: &SupervisorEvent) -> String {
                 "seq: {seq}\nevent: reactor_reaction\ntag: {tag}\nlevel: {level}\nnode: {node}\nin: {inputs}\nout: {outputs}"
             )
         }
+        SupervisorEvent::SupervisorError { context, error } => {
+            format!("seq: {seq}\nevent: supervisor_error\ncontext: {context}\nerror: {error}")
+        }
     }
 }
 
@@ -218,20 +221,28 @@ impl ControlServer {
         self.watchers.retain(|(id, _)| *id != conn_id);
     }
 
-    pub(crate) fn broadcast_new_events(&mut self, events: &[SupervisorEvent]) {
+    pub(crate) fn broadcast_new_events(
+        &mut self,
+        events: &[SupervisorEvent],
+    ) -> Vec<(u64, io::Error)> {
+        let mut errors: Vec<(u64, io::Error)> = Vec::new();
         if self.watchers.is_empty() {
             self.last_broadcast_idx = events.len();
-            return;
+            return errors;
         }
         if self.last_broadcast_idx >= events.len() {
-            return;
+            return errors;
         }
         let mut dead: Vec<u64> = Vec::new();
         for (seq, ev) in events.iter().enumerate().skip(self.last_broadcast_idx) {
             let card = format_event_card(seq + 1, ev);
             for (id, fd) in &self.watchers {
-                if linux::send_text(fd.as_raw_fd(), &card).is_err() {
+                if dead.contains(id) {
+                    continue;
+                }
+                if let Err(e) = linux::send_text(fd.as_raw_fd(), &card) {
                     dead.push(*id);
+                    errors.push((*id, e));
                 }
             }
         }
@@ -239,6 +250,7 @@ impl ControlServer {
         if !dead.is_empty() {
             self.watchers.retain(|(id, _)| !dead.contains(id));
         }
+        errors
     }
 }
 
