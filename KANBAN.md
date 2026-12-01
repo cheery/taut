@@ -12,19 +12,20 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — P3.2 verified! Ready to pull P3.3 next.)*
+*(Empty — P3.3 verified! Ready to pull P3.4 next.)*
 
 ---
 
 ## Ready (Next Pull — Phase 3 Candidates, aligned with [`docs/principles.md`](docs/principles.md))
 
-- [ ] **P3.3 — Effortless Install Verification (`taut verify`)**: Disposable sandboxed dry-run install/launch + contract smoke test inside a temporary `state_dir`, Landlock domain, and cgroup budget with zero host residue.
 - [ ] **P3.4 — Security Hardening (Default-Deny `pulls`, SHA-256 Binary Pinning, seccomp-bpf)**: Tighten default manifest confinement and executable integrity checks.
 - [ ] **P3.5 — Automated Kaizen Replay (`taut replay`)**: Rewind to a logged snapshot from a Kaizen journal and deterministically re-run a failed step or Reactor wave.
 
 ---
 
 ## Done (Verified)
+
+- [x] **P3.3 — Effortless Install Verification (`taut verify`)**: Added optional `verify_card:` / `verify_expect:` contract fields in [`src/canvas.rs`](src/canvas.rs), in-process [`Supervisor::probe_node_card`](src/supervisor.rs), disposable zero-residue verification engine ([`src/verify.rs`](src/verify.rs): redirects `state_dir` into temp sandbox, strips host `rw_path`, applies safe default resource limits, runs preflight + contract/launch smoke checks with clean per-node state reset, guarantees full cleanup), `taut verify` CLI, and standalone `taut_verify` MCP tool. Verified 40/40 tests including [`tests/p3_3_verify.rs`](tests/p3_3_verify.rs).
 
 - [x] **P3.2 — Canvas Session Resume & `QUIESCE` Protocol**: Added plain-text atomic [`SessionState`](src/session.rs) persistence (`--session <file>`, `SESSION`, `CHECKPOINT`, `taut session`, `taut checkpoint`, `taut_session`, `taut_checkpoint`) restoring live `pinned` roots, `wip_limit`, and `snapshot.<node>` refs across restarts, plus two-phase `QUIESCE <reason>` -> `QUIESCE_ACK` -> `SIGTERM` graceful flush protocol ([`ControlEvent::Quiesce`](src/client.rs), `NodeState::Quiescing`, `demo_node buffered-service`). Verified 37/37 tests including [`tests/p3_2_session_resume_quiesce.rs`](tests/p3_2_session_resume_quiesce.rs).
 

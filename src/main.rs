@@ -9,6 +9,7 @@ use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController
 use taut::journal::Journal;
 use taut::linux;
 use taut::supervisor::Supervisor;
+use taut::verify::{VerifyOptions, verify_canvas};
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -26,6 +27,44 @@ fn main() -> io::Result<()> {
             with_backend(cgroup_arg, |controller| {
                 run_oneshot(canvas, controller, log_arg, snap_arg)
             })
+        }
+        Some("verify") => {
+            let canvas_path = require_arg(
+                &args,
+                2,
+                "taut verify <canvas_file> [--node <name>] [--timeout-ms <ms>] [--cgroup-root <dir>]",
+            )?;
+            let node_filter = parse_flag(&args[3..], "--node").map(str::to_string);
+            let cgroup_arg = parse_flag(&args[3..], "--cgroup-root").map(PathBuf::from);
+            let timeout = match parse_flag(&args[3..], "--timeout-ms") {
+                Some(v) => {
+                    let ms = v.parse::<u64>().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid --timeout-ms '{v}'"),
+                        )
+                    })?;
+                    Duration::from_millis(ms)
+                }
+                None => VerifyOptions::default().timeout,
+            };
+            let canvas = load_canvas(canvas_path)?;
+            let opts = VerifyOptions {
+                node_filter,
+                timeout,
+                ..VerifyOptions::default()
+            };
+            let mut all_ok = false;
+            with_backend(cgroup_arg, |controller| {
+                let report = verify_canvas(&canvas, controller, &opts)?;
+                println!("{}", report.format_cards());
+                all_ok = report.all_passed();
+                Ok(())
+            })?;
+            if !all_ok {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Some("daemon") => {
             let canvas_path = require_arg(
@@ -205,6 +244,7 @@ fn print_usage() {
     eprintln!("Taut — Rootless Pull-Based Canvas Supervisor");
     eprintln!("Usage:");
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
+    eprintln!("  taut verify <canvas_file> [--node <name>] [--timeout-ms <ms>] [--cgroup-root <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>]");
     eprintln!("  taut status | graph | faults | session | checkpoint | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
     eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--sock <path>]");

@@ -86,6 +86,10 @@ pub struct NodeSpec {
     pub in_ports: Vec<String>,
     /// Declared Reactor output ports (`out: y`).
     pub out_ports: Vec<String>,
+    /// Optional smoke-test request card sent by `taut verify` over `SOCK_SEQPACKET`.
+    pub verify_card: Option<String>,
+    /// Optional expected substring in the `verify_card` reply.
+    pub verify_expect: Option<String>,
 }
 
 impl NodeSpec {
@@ -108,6 +112,8 @@ impl NodeSpec {
             limits: ResourceLimits::default(),
             in_ports: Vec::new(),
             out_ports: Vec::new(),
+            verify_card: None,
+            verify_expect: None,
         }
     }
 }
@@ -455,6 +461,8 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let mut limits = ResourceLimits::default();
     let mut in_ports: Vec<String> = Vec::new();
     let mut out_ports: Vec<String> = Vec::new();
+    let mut verify_card: Option<String> = None;
+    let mut verify_expect: Option<String> = None;
 
     for line in lines {
         let (key, val) = line.split_once(':').ok_or_else(|| ParseError {
@@ -584,6 +592,22 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
                     }
                 }
             }
+            "verify_card" => {
+                if val.is_empty() {
+                    return Err(ParseError {
+                        message: "empty 'verify_card' field".to_string(),
+                    });
+                }
+                verify_card = Some(val.to_string());
+            }
+            "verify_expect" => {
+                if val.is_empty() {
+                    return Err(ParseError {
+                        message: "empty 'verify_expect' field".to_string(),
+                    });
+                }
+                verify_expect = Some(val.to_string());
+            }
             other => {
                 return Err(ParseError {
                     message: format!("unknown field '{other}'"),
@@ -598,6 +622,11 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let program = program.ok_or_else(|| ParseError {
         message: format!("node '{name}' missing required 'cmd' field"),
     })?;
+    if verify_expect.is_some() && verify_card.is_none() {
+        return Err(ParseError {
+            message: format!("node '{name}' sets 'verify_expect' without 'verify_card'"),
+        });
+    }
 
     Ok(NodeSpec {
         name,
@@ -605,7 +634,7 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         args,
         env,
         pinned,
-        cooldown: Duration::from_millis(cooldown_ms),
+        cooldown: Duration::ZERO.max(Duration::from_millis(cooldown_ms)),
         state_dir,
         ro_paths,
         rw_paths,
@@ -617,6 +646,8 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         limits,
         in_ports,
         out_ports,
+        verify_card,
+        verify_expect,
     })
 }
 

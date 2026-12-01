@@ -1420,6 +1420,101 @@ impl<C: ProcessController> Supervisor<C> {
         cards.join("\n\n")
     }
 
+    /// Execute a single disposable smoke-test probe against `node_name`:
+    /// grants a temporary capability lease, spawns/thaws the node under Landlock + cgroup,
+    /// sends `card` directly over `SOCK_SEQPACKET`, drives `step()` until a reply or fault
+    /// arrives (allowing transitive pulls), and cleanly quiesces/tears down the lease.
+    pub fn probe_node_card(
+        &mut self,
+        node_name: &str,
+        card: &str,
+        timeout: Duration,
+    ) -> io::Result<String> {
+        self.require_no_andon()?;
+        let idx = self.lookup(node_name)?;
+
+        let (lease_r, lease_w) = linux::lease_pipe()?;
+        let (sup_data, child_data) = linux::seqpacket_pair()?;
+        let lease_id = self.next_lease_id;
+        self.next_lease_id += 1;
+
+        self.nodes[idx].inbound_leases.push(Lease {
+            id: lease_id,
+            from: "verify".to_string(),
+            read_fd: lease_r,
+        });
+
+        let probe_res: io::Result<String> = (|| {
+            self.reconcile_node(idx)?;
+            let target_ctrl = self.nodes[idx]
+                .ctrl_fd
+                .as_ref()
+                .ok_or_else(|| {
+                    io::Error::other(format!("node '{node_name}' control socket unavailable"))
+                })?
+                .as_raw_fd();
+            linux::send_packet_with_fds(target_ctrl, b"ACCEPT verify", &[child_data.as_raw_fd()])?;
+            drop(child_data);
+
+            linux::send_text(sup_data.as_raw_fd(), card)?;
+
+            let deadline = Instant::now() + timeout;
+            loop {
+                self.step(Duration::from_millis(10))?;
+
+                let mut pfd = [PollFd {
+                    fd: sup_data.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                }];
+                if linux::poll_fds(&mut pfd, 0)? > 0 && pfd[0].revents != 0 {
+                    match linux::recv_packet_with_fds(sup_data.as_raw_fd())? {
+                        Some((bytes, _)) => {
+                            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                        None => {
+                            // Give pidfd/stderr a brief turn to surface crash reason if node died.
+                            let _ = self.step(Duration::from_millis(10));
+                            let detail = self.nodes[idx]
+                                .last_error
+                                .clone()
+                                .unwrap_or_else(|| "closed channel before replying".to_string());
+                            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, detail));
+                        }
+                    }
+                }
+
+                if let Some(ref andon) = self.andon {
+                    return Err(io::Error::other(format!(
+                        "andon triggered ({}: {})",
+                        andon.source, andon.reason
+                    )));
+                }
+                if matches!(self.nodes[idx].state, NodeState::Stopped) {
+                    let detail = self.nodes[idx]
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "exited before replying".to_string());
+                    return Err(io::Error::other(detail));
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("verify probe timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+            }
+        })();
+
+        drop(sup_data);
+        drop(lease_w);
+        if let Err(e) = self.drop_lease(idx, lease_id) {
+            self.record_supervisor_io_error(&format!("verify.drop_lease({node_name})"), &e);
+        }
+        self.shutdown_all()?;
+        probe_res
+    }
+
     /// Execute a deterministic Lingua Franca Reactor wave starting from `seeds` at `start_tag`
     /// up to logical time `max_time` (inclusive).
     ///

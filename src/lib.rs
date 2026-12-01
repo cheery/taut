@@ -10,3 +10,4 @@ pub mod linux;
 pub mod session;
 pub mod snapshot;
 pub mod supervisor;
+pub mod verify;

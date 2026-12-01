@@ -150,3 +150,12 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - **`Drop` double-shutdown guard**: `Supervisor::shutdown_all()` captures live `pinned` roots *before* clearing pins for teardown and sets `shutdown_saved_session = true` so `Drop::drop` calling `shutdown_all()` a second time never clobbers the saved session with `pinned: none`.
   - **Latent `reap_node` bug caught by `spike7_kanban_wip`**: Reaping a superseded stopping/quiescing instance (`was_stopping == true`) while a node had just been freshly re-pinned previously cleared `node.pinned = false` unconditionally. Guarding unpin with `if !was_stopping` preserves fresh pins while still preventing crash-restart loops.
 - **Test suite**: 37/37 passing (17 unit + 20 real-process integration tests including [`tests/p3_2_session_resume_quiesce.rs`](tests/p3_2_session_resume_quiesce.rs)), 0 external crates, 0 compiler warnings.
+
+## 2026-12-01 — Session 2 (cont.): P3.3 Verified (Effortless Install Verification `taut verify`)
+
+- **What we built**: Declarative `verify_card:` / `verify_expect:` smoke-contract fields in [`src/canvas.rs`](src/canvas.rs), in-process [`Supervisor::probe_node_card`](src/supervisor.rs), zero-residue disposable verifier [`src/verify.rs`](src/verify.rs), `taut verify <canvas> [--node <name>] [--timeout-ms <ms>]` CLI in [`src/main.rs`](src/main.rs), and standalone `taut_verify` MCP tool in [`src/bin/taut_mcp.rs`](src/bin/taut_mcp.rs).
+- **Key Poka-Yoke invariants verified**:
+  - **Zero host residue**: `verify_canvas` redirects every declared `state_dir` into a unique temp directory owned by an RAII `TempSandboxGuard` and **strips declared host `rw_path` grants** so Landlock blocks any attempted host write (`EACCES (13)`) even during malicious/broken dry-runs.
+  - **Per-node transitive state isolation**: Wiping the entire ephemeral `state_root` (not just the single target node's subdir) before each node check prevents earlier verification runs from leaking state into transitive pull dependencies (caught immediately by `relay -> store` returning `count=2` instead of `count=1` on first test run!).
+  - **Single-threaded in-process probing**: Driving `Supervisor::step()` alongside non-blocking `sup_data` `poll()` verifies transitive pulls, `stderr` capture, OOM/Andon detection, and `QUIESCE` teardown cleanly without needing a background daemon or Unix socket.
+- **Test suite**: 40/40 passing (18 unit + 22 real-process integration tests including [`tests/p3_3_verify.rs`](tests/p3_3_verify.rs)), 0 external crates, 0 compiler warnings.

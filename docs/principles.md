@@ -20,9 +20,9 @@ Every principle below is tracked honestly against **what is verified today** and
 *Testing whether a program installs and works as expected must be trivial and risk-free.*
 
 - **Verified today**:
-  - Primitives exist (`taut_shim`, Landlock, `TX_BEGIN`/`TX_ROLLBACK`, disposable `state_dir`), and Taut's own 32-test suite runs in ~2 seconds.
+  - **`taut verify <canvas> [--node <name>]`** & standalone **`taut_verify`** MCP tool ([`src/verify.rs`](src/verify.rs)): runs an isolated, disposable preflight + launch/contract (`verify_card:`/`verify_expect:`) smoke test inside a temporary `state_dir`, Landlock confinement (with host `rw_path` stripped), and safe default cgroup v2 resource budgets, surfacing `stderr_tail` on failure and discarding all temporary state with `host_residue: none`.
+  - Taut's own 40-test suite (unit + real-process integration) runs in ~2 seconds.
 - **Open goals**:
-  - Add **`taut verify <canvas|component>`**: runs an isolated, ephemeral dry-run installation & smoke test inside a temporary `state_dir` + Landlock + cgroup v2 budget, checks readiness/contract health, reports pass/fail clearly, and discards all temporary state with zero host residue.
   - Pair with reproducible tool packaging (Nix/OCI/content-addressed bundles) once chosen.
 
 ## 3. Secure by Design

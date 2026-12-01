@@ -12,8 +12,11 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use taut::canvas::Canvas;
 use taut::control::{default_socket_path, pull_external, send_command};
+use taut::freezer::SignalGroupController;
 use taut::json::{self, JsonValue, escape_json_str};
+use taut::verify::{VerifyOptions, verify_canvas};
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -126,6 +129,18 @@ fn dispatch_tool(sock: &Path, name: &str, args: Option<&JsonValue>) -> (String, 
         "taut_faults" => run_ctl(sock, "FAULTS"),
         "taut_session" => run_ctl(sock, "SESSION"),
         "taut_checkpoint" => run_ctl(sock, "CHECKPOINT"),
+        "taut_verify" => {
+            let canvas_path = match req_str(args, "canvas_path") {
+                Ok(p) => p,
+                Err(e) => return (e, true),
+            };
+            let node_filter = args
+                .and_then(|a| a.get("node"))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            run_verify_tool(canvas_path, node_filter)
+        }
         "taut_logs" => match req_str(args, "node") {
             Ok(node) => run_ctl(sock, &format!("LOGS {node}")),
             Err(e) => (e, true),
@@ -288,6 +303,25 @@ fn run_transactional_step(
     }
 }
 
+fn run_verify_tool(canvas_path: &str, node_filter: Option<String>) -> (String, bool) {
+    let src = match std::fs::read_to_string(canvas_path) {
+        Ok(s) => s,
+        Err(e) => return (format!("ERR failed to read '{canvas_path}': {e}"), true),
+    };
+    let canvas = match Canvas::parse(&src) {
+        Ok(c) => c,
+        Err(e) => return (format!("ERR {e}"), true),
+    };
+    let opts = VerifyOptions {
+        node_filter,
+        ..VerifyOptions::default()
+    };
+    match verify_canvas(&canvas, SignalGroupController, &opts) {
+        Ok(report) => (report.format_cards(), !report.all_passed()),
+        Err(e) => (format!("ERR verify failed: {e}"), true),
+    }
+}
+
 fn is_failure_card(reply: &str) -> bool {
     reply.starts_with("ERR ")
         || reply.starts_with("DENIED ")
@@ -303,6 +337,7 @@ fn tools_manifest_json() -> &'static str {
 {"name":"taut_faults","description":"Inspect recent Canvas faults (crashes, OOM kills, pull rejections, WIP limit hits, and supervisor I/O errors) with captured stderr tails.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_session","description":"Inspect the live Canvas session state (session file path, active pinned roots, wip_limit, and latest snapshot refs).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_checkpoint","description":"Atomically persist the live Canvas session state (pinned roots, wip_limit, snapshot refs) to the configured --session checkpoint file.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"taut_verify","description":"Run an isolated, zero-residue dry-run install and contract smoke verification of a declarative Canvas file (or single node) inside a temporary state_dir and Landlock sandbox.","inputSchema":{"type":"object","properties":{"canvas_path":{"type":"string","description":"Path to the .canvas file to verify"},"node":{"type":"string","description":"Optional single node name to verify"}},"required":["canvas_path"],"additionalProperties":false}},
 {"name":"taut_logs","description":"Read the captured per-node stderr ring-buffer from the Taut supervisor.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Canvas node name"}},"required":["node"],"additionalProperties":false}},
 {"name":"taut_call","description":"Pull a capability handle to a Canvas node on demand, send one text card directly over SOCK_SEQPACKET, return its response card, and release the lease.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Target Canvas node name"},"card":{"type":"string","description":"Request card text (e.g. shell command for a taut_shim exec node)"}},"required":["node","card"],"additionalProperties":false}},
 {"name":"taut_react","description":"Execute a deterministic Lingua Franca Reactor wave across wired Canvas nodes at logical tag (t,m).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"Arguments for REACT, e.g. '0,0 until=10 source.x=10'"}},"required":["spec"],"additionalProperties":false}},
