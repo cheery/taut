@@ -12,19 +12,20 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — P4.2 verified! Ready to pull P4.3 next.)*
+*(Empty — P4.3 verified! Ready to pull P4.4 next.)*
 
 ---
 
 ## Ready (Next Pull — Phase 4 Roadmap, per [`ADR 0004`](docs/decisions/0004-phase4-daily-driver-and-taut-bundles.md))
 
-- [ ] **P4.3 — Calm Live Terminal Dashboard (`taut top`)**: Zero-dependency live terminal view over `STATUS` + `WATCH` showing Running/Frozen/Stopped footprint, WIP slots, Andon state, and recent events without visual noise.
 - [ ] **P4.4 — Content-Addressed Taut Bundles (`taut pack` & `bundle:`)**: Compact, zero-lock-in distro-portable `store/sha256-<hash>/` bundle format (manifest + binary + optional relative libs/assets) integrated with Landlock `ro_path`, SHA-256 verification, and `taut verify`.
 - [ ] **P4.5 — Port/Card Contracts & Stricter `seccomp` Profiles**: Optional declarative port/card schema validation and tighter per-component `seccomp` profiles (`pure` / `baseline`).
 
 ---
 
 ## Done (Verified)
+
+- [x] **P4.3 — Calm Live Terminal Dashboard (`taut top`)**: Added zero-dependency, event-driven (`WATCH` + `poll()`) calm terminal dashboard ([`src/top.rs`](src/top.rs), `taut top [--once] [--interval-ms <ms>] [--no-color]`) displaying Running/Frozen/Stopped footprint, tracked memory usage, Kanban WIP, Andon banner, per-node table, and recent compressed event stream. Verified 52/52 tests including [`tests/p4_3_top_dashboard.rs`](tests/p4_3_top_dashboard.rs).
 
 - [x] **P4.2 — `systemd --user` Integration & Daily-Driver Canvas**: Added rootless `Delegate=yes` `systemd --user` unit renderer/installer/uninstaller & `taut mcp-config` JSON generator ([`src/systemd.rs`](src/systemd.rs), `taut service render|install|uninstall`, `taut mcp-config`), verified daily-driver [`examples/dev-workspace.canvas`](examples/dev-workspace.canvas), and concise [`docs/daily-driver.md`](docs/daily-driver.md) guide. Verified 50/50 tests including [`tests/p4_2_systemd_and_daily_driver.rs`](tests/p4_2_systemd_and_daily_driver.rs).
 

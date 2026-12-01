@@ -15,6 +15,7 @@ use taut::systemd::{
     SystemdUnitConfig, default_state_root, default_user_unit_dir, render_mcp_config_json,
     uninstall_unit,
 };
+use taut::top::run_top;
 use taut::verify::{VerifyOptions, verify_canvas};
 
 fn main() -> io::Result<()> {
@@ -197,6 +198,27 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
+        Some("top") => {
+            let flags = &args[2..];
+            let sock = sock_from_args(flags);
+            let once = flags.iter().any(|a| a == "--once");
+            let no_color = once
+                || flags.iter().any(|a| a == "--no-color")
+                || std::env::var_os("NO_COLOR").is_some();
+            let interval = match parse_flag(flags, "--interval-ms") {
+                Some(v) => {
+                    let ms = v.parse::<u64>().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid --interval-ms '{v}'"),
+                        )
+                    })?;
+                    Duration::from_millis(ms)
+                }
+                None => Duration::from_millis(1000),
+            };
+            run_top(&sock, once, interval, !no_color)
+        }
         Some("call") => {
             let node = require_arg(&args, 2, "taut call <node> <card> [--sock <path>]")?;
             let payload = require_arg(&args, 3, "taut call <node> <card> [--sock <path>]")?;
@@ -344,7 +366,7 @@ fn print_usage() {
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut verify <canvas_file> [--node <name>] [--timeout-ms <ms>] [--cgroup-root <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>]");
-    eprintln!("  taut status | graph | inspect <node> | faults | session | checkpoint | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
+    eprintln!("  taut status | graph | inspect <node> | top [--once] | faults | session | checkpoint | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
     eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");

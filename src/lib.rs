@@ -14,4 +14,5 @@ pub mod sha256;
 pub mod snapshot;
 pub mod supervisor;
 pub mod systemd;
+pub mod top;
 pub mod verify;

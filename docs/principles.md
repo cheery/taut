@@ -107,8 +107,9 @@ Every principle below is tracked honestly against **what is verified today** and
 
 - **Verified today**:
   - Demand-driven Pull GC + `cgroup.freeze` hysteresis eliminate idle daemon sprawl; Kanban `max_pinned` prevents concurrent task overload; Andon interrupts only on genuine anomalies.
+  - Event-driven `taut top` ([`src/top.rs`](../src/top.rs)): zero-busy-poll live dashboard over `WATCH` + `STATUS` surfacing Running/Frozen/Stopped footprint, aggregated cgroup memory usage, WIP slots, and Andon status cleanly (`--once` / `NO_COLOR` supported).
 - **Open goals**:
-  - Surface concise, low-noise diagnostics and resource/energy visibility (e.g. active vs. frozen vs. stopped footprint) without notification fatigue.
+  - Optional per-node CPU time / energy accounting once daily-driver telemetry needs emerge.
 
 ## 13. Risk-Free Experimentation & Cheap Reversibility
 *Upgrading tools, testing prompts/models, or evolving a Canvas should always be one step away from clean reversal.*
