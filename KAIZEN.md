@@ -1,0 +1,28 @@
+# Kaizen Log
+
+Append-only record of verified learnings, invalidated assumptions, environment facts, and standard refinements across sessions. Keep entries terse and actionable. Promote permanent rules into [`AGENTS.md`](AGENTS.md) or [`docs/decisions/`](docs/decisions/README.md).
+
+---
+
+## 2026-12-01 — Session 1: Project Bootstrap & Founding Decisions
+
+- **What we did**: Established a minimal Lean workspace structure (`README.md`, `AGENTS.md`, `KANBAN.md`, `KAIZEN.md`, `docs/decisions/README.md`) and preserved the founding Finnish note at [`docs/origin.md`](docs/origin.md).
+- **Decisions settled**: Locked v1 direction in [`0001-v1-scope-canvas-supervisor.md`](docs/decisions/0001-v1-scope-canvas-supervisor.md) (rootless Canvas Supervisor first, Rust, Taut-native components, Ubuntu host, AI harness decoupled, Lingua Franca Reactor north star; packaging & IPC wire format intentionally deferred) and [`0002-state-and-effect-boundaries.md`](docs/decisions/0002-state-and-effect-boundaries.md) (Pure / Local-Stateful / External-Effect separation).
+- **Process note**: Single-file `KANBAN.md` (WIP=1) chosen over a per-card `board/` directory. Re-evaluate if a vertical slice ever needs richer per-task notes than a single board line + ADR/code.
+- **Environment risk to verify**: Ubuntu hosts often restrict unprivileged user namespaces via AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`); verify alongside systemd user cgroup v2 delegation and Landlock ABI in the first host probe.
+- **Environment blocker (A6)**: Standard sandbox failed with `sandbox configuration error: readonly ~/budgeting: non-absolute file path`. Waiting for user fix before executing commands.
+- **Repo fact**: Workspace is an initialized git repository on branch `main`.
+
+## 2026-12-01 — Session 1 (cont.): Host Capability Probe Verified
+
+- **Sandbox fixed**: Standard sandbox commands work cleanly now (A6 cleared).
+- **Verified host facts (Ubuntu 26.04.1 LTS)**:
+  - Kernel: `Linux 7.0.0-44-generic` (`x86_64`).
+  - Workspace filesystem: `ext4` on LVM (no Btrfs on `/` — confirms we must not hardcode Btrfs assumptions).
+  - Toolchain: `rustc 1.97.1`, `cargo 1.97.1`, `cc`, `python3`, `systemd-run`.
+  - **Landlock ABI 8** supported (`landlock_create_ruleset` version check succeeded).
+  - **`pidfd_open`** and **`AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS`** verified working in-sandbox.
+  - **cgroup v2 delegation**: Unified hierarchy; `/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/` is owned by `henri:henri` with delegated `cpu memory pids` controllers (`cgroup.freeze`, `cgroup.kill` present). Running Taut under `systemd-run --user --scope -p Delegate=yes` (or a `systemd --user` unit) gives a writable rootless cgroup subtree on the host.
+  - **Ubuntu userns restriction**: `kernel.apparmor_restrict_unprivileged_userns = 1`. Good news: Canvas Supervisor v1 (capability fds, `pidfd_open`, Landlock ABI 8, delegated cgroup v2) does **not** need user namespaces! Note this for later OverlayFS work (will need an AppArmor profile on Ubuntu or alternative layering).
+- **Dev sandbox constraints**: Inside the AI command sandbox, `unshare` returns `ENOSYS`, `/run/user/1000` is hidden, and network is off. Implication: (1) Spike 1 can use zero external Cargo crates (`std` + tiny `linux.rs` syscall shim) for instant offline builds; (2) isolate process freezing behind a trait (`CgroupV2Freezer` for real host runs + explicit `ProcessGroupFreezer` test backend for sandboxed automated tests).
+- **Git**: Initialized on `main`, no commits yet.
