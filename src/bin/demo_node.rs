@@ -115,7 +115,23 @@ fn run_service(client: TautClient) -> io::Result<()> {
                 Some((bytes, _fds)) => {
                     counter += 1;
                     let body = String::from_utf8_lossy(&bytes);
-                    let reply = format!("pid={pid}\ncount={counter}\ncaller={caller}\n\n{body}");
+                    let trimmed = body.trim();
+                    let reply = if trimmed == "try-spawn" {
+                        match std::process::Command::new("/bin/true").spawn() {
+                            Ok(mut child) => {
+                                let _ = child.wait();
+                                "OK spawned".to_string()
+                            }
+                            Err(e) => format!("DENIED errno={}", e.raw_os_error().unwrap_or(-1)),
+                        }
+                    } else if trimmed == "try-socket" {
+                        match TcpStream::connect("127.0.0.1:1") {
+                            Ok(_) => "OK socket".to_string(),
+                            Err(e) => format!("DENIED errno={}", e.raw_os_error().unwrap_or(-1)),
+                        }
+                    } else {
+                        format!("pid={pid}\ncount={counter}\ncaller={caller}\n\n{body}")
+                    };
                     let _ = linux::send_text(data_fd.as_raw_fd(), &reply);
                 }
             }

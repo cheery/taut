@@ -12,17 +12,19 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — P4.4 verified! Ready to pull P4.5 next.)*
+*(Empty — Phases 1–4 complete!)*
 
 ---
 
-## Ready (Next Pull — Phase 4 Roadmap, per [`ADR 0004`](docs/decisions/0004-phase4-daily-driver-and-taut-bundles.md))
+## Ready (Next Pull)
 
-- [ ] **P4.5 — Port/Card Contracts & Stricter `seccomp` Profiles**: Optional declarative port/card schema validation and tighter per-component `seccomp` profiles (`pure` / `baseline`).
+*(Empty — awaiting Phase 5 direction or live daily-driver feedback.)*
 
 ---
 
 ## Done (Verified)
+
+- [x] **P4.5 — Port/Card Contracts & Stricter `seccomp` Profiles**: Added optional typed port contracts ([`PortType`](src/canvas.rs): `any`/`str`/`int`/`float`/`bool`/`json` on `in:`/`out:` ports) with static wire compatibility validation, runtime Reactor input/output contract validation recording `contract_error` faults in `FAULTS`, static `.rodata` **`seccomp: pure`** BPF profile ([`src/seccomp.rs`](src/seccomp.rs), blocking `fork`/`vfork`/`clone`/`clone3`/`execveat`, `socket`/`connect`/`bind`/`listen`/`accept`/`accept4`/`socketpair`, and FS mutation syscalls with `EPERM`, plus static Poka-Yoke rejection of `seccomp: pure` + `allow_tcp: true`), and `INSPECT`/`taut verify` surfacing (`landlock+seccomp-pure`). Verified 56/56 tests including [`tests/p4_5_contracts_and_pure_seccomp.rs`](tests/p4_5_contracts_and_pure_seccomp.rs).
 
 - [x] **P4.4 — Content-Addressed Taut Bundles (`taut pack` & `bundle:`)**: Added zero-lock-in content-addressed bundle store ([`src/bundle.rs`](src/bundle.rs): `store/sha256-<merkle>/` with plain-text `manifest.card`, `bin/`, optional `--bundle-libs`/`--lib` `lib/` auto-wired via `LD_LIBRARY_PATH` + Landlock `exec_paths`, and read-only `share/` assets via `TAUT_BUNDLE_DIR`), `bundle:` & `args:` Canvas manifest fields inheriting defaults, full pre-exec & `taut verify` cryptographic tamper checks, `INSPECT` metadata, and `taut pack` / `taut bundles` / `taut bundle-verify` CLI. Verified 54/54 tests including [`tests/p4_4_taut_bundles.rs`](tests/p4_4_taut_bundles.rs).
 

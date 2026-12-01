@@ -10,10 +10,10 @@ Every principle below is tracked honestly against **what is verified today** and
 
 - **Verified today**:
   - Landlock ABI 8 confines filesystem writes to explicit `TAUT_STATE_DIR` / `rw_path`, blocks undeclared TCP (`allow_tcp: false`), and scopes signals/abstract Unix sockets.
-  - Capability pulls are **default-deny** (`PullPolicy::AllowList([])` unless explicit targets or `pulls: any` are declared); `in:`/`out:` ports and `wire:`s are statically validated against undeclared endpoints and zero-delay cycles.
-  - Live introspection via `STATUS`, `GRAPH`, `INSPECT <node>` (`taut inspect` / `taut_inspect` showing effective Landlock exec/ro/rw paths, seccomp, SHA-256, budgets, leases, ports/wires, and recent faults), `FAULTS`, `LOGS`, `SESSION`, `EVENTS`, `WATCH`, and the append-only Kaizen journal.
+  - Capability pulls are **default-deny** (`PullPolicy::AllowList([])` unless explicit targets or `pulls: any` are declared); `in:`/`out:` ports support optional typed contracts (`any`/`str`/`int`/`float`/`bool`/`json`) with static wire type checking, static zero-delay cycle rejection, and runtime Reactor input/output validation (`contract_error` faults).
+  - Live introspection via `STATUS`, `GRAPH`, `INSPECT <node>` (`taut inspect` / `taut_inspect` showing effective Landlock exec/ro/rw paths, seccomp, SHA-256, budgets, leases, typed ports/wires, and recent faults), `FAULTS`, `LOGS`, `SESSION`, `EVENTS`, `WATCH`, and the append-only Kaizen journal.
 - **Open goals**:
-  - Add lightweight port/card contract validation (`P4.5`).
+  - Optional richer structured card schemas (multi-field record/enum contracts) if real daily-driver workloads need them.
 
 ## 2. Effortless Install Verification
 *Testing whether a program installs and works as expected must be trivial and risk-free.*
@@ -21,7 +21,7 @@ Every principle below is tracked honestly against **what is verified today** and
 - **Verified today**:
   - **`taut verify <canvas> [--node <name>]`** & standalone **`taut_verify`** MCP tool ([`src/verify.rs`](src/verify.rs)): runs an isolated, disposable preflight + launch/contract (`verify_card:`/`verify_expect:`) smoke test inside a temporary `state_dir`, Landlock confinement (with host `rw_path` stripped), and safe default cgroup v2 resource budgets, surfacing `stderr_tail` on failure and discarding all temporary state with `host_residue: none`.
   - Composes directly with **Content-Addressed Taut Bundles** (`taut pack` + `bundle: sha256:<hex>`): verifies full Merkle/per-file integrity and inherited smoke contracts before adopting any new bundle.
-  - Taut's own 54-test suite (unit + real-process integration) runs in seconds.
+  - Taut's own 56-test suite (unit + real-process integration) runs in seconds.
 - **Open goals**:
   - Optional remote/P2P bundle fetch & signature trust rings once multi-machine sharing is needed.
 
@@ -29,9 +29,9 @@ Every principle below is tracked honestly against **what is verified today** and
 *Security is a default architectural property, not an afterthought.*
 
 - **Verified today**:
-  - Strictly rootless (no privileged daemon); `PR_SET_NO_NEW_PRIVS` + Landlock ABI 8 + static `seccomp-bpf` baseline enacted in `pre_exec` before `execve`; default-deny `pulls` (`none`); default-deny TCP; optional pinned executable **SHA-256 content digests** (`sha256:` verified pre-exec and via `taut hash` / `taut verify`); owner-only (`0600`) Unix control socket; explicit `TAUT_STATE_DIR` (no hidden state); cgroup v2 `memory.max`/`pids.max`/`cpu.max`; human-only `taut andon-clear` (withheld from `taut_mcp`).
+  - Strictly rootless (no privileged daemon); `PR_SET_NO_NEW_PRIVS` + Landlock ABI 8 + static `seccomp-bpf` profiles (`baseline` default, stricter `pure` profile blocking process spawning, socket creation, and FS mutations) enacted in `pre_exec` before `execve`; default-deny `pulls` (`none`); default-deny TCP; pinned executable SHA-256 digests (`sha256:`) and full Merkle-verified **Content-Addressed Taut Bundles** (`bundle: sha256:<hex>`); owner-only (`0600`) Unix control socket; explicit `TAUT_STATE_DIR` (no hidden state); cgroup v2 `memory.max`/`pids.max`/`cpu.max`; human-only `taut andon-clear` (withheld from `taut_mcp`).
 - **Open goals**:
-  - Optional stricter per-component seccomp allowlists and content-addressed package bundles.
+  - Optional bundle signing / trust policies for sharing bundles across machines.
 
 ## 4. No Central Server by Default
 *Local-first architecture with no mandatory central server.*
@@ -56,7 +56,7 @@ Every principle below is tracked honestly against **what is verified today** and
 *Minimize attack surface and contain blast radius at the kernel boundary.*
 
 - **Verified today**:
-  - Zero third-party Rust dependencies (minimal supply-chain attack surface); no listening network ports by default; rootless execution; Landlock FS/TCP/signal/abstract-socket isolation; default **`seccomp-bpf` baseline** syscall filter (blocking non-native ABIs and 26 high-risk kernel syscalls with `EPERM`); **default-deny `pulls`**; **SHA-256 executable pinning**; cgroup v2 OOM and fork-bomb (`pids.max`) containment.
+  - Zero third-party Rust dependencies (minimal supply-chain attack surface); no listening network ports by default; rootless execution; Landlock FS/TCP/signal/abstract-socket isolation; static **`seccomp-bpf`** profiles (`baseline` default blocking non-native ABIs and 26 high-risk kernel syscalls with `EPERM`, plus stricter **`seccomp: pure`** blocking `fork`/`clone`/`socket`/`connect`/FS-mutation syscalls); **default-deny `pulls`**; **SHA-256 executable & Merkle bundle verification**; cgroup v2 OOM and fork-bomb (`pids.max`) containment.
 - **Open goals**:
   - Optional mount/PID namespace isolation (where host AppArmor permits).
 

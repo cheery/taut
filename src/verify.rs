@@ -214,8 +214,10 @@ pub fn verify_canvas<C: ProcessController>(
     for (_, node_name) in targets {
         let spec = &canvas.nodes[&node_name];
         let sandbox_str = match (spec.sandbox, spec.seccomp) {
+            (SandboxMode::Landlock, SeccompMode::Pure) => "landlock+seccomp-pure",
             (SandboxMode::Landlock, SeccompMode::Baseline) => "landlock+seccomp",
             (SandboxMode::Landlock, SeccompMode::Off) => "landlock",
+            (SandboxMode::Off, SeccompMode::Pure) => "seccomp-pure",
             (SandboxMode::Off, SeccompMode::Baseline) => "seccomp",
             (SandboxMode::Off, SeccompMode::Off) => "off",
         };

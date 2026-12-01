@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 
-use crate::canvas::{Canvas, PullPolicy, SandboxMode, SeccompMode};
+use crate::canvas::{Canvas, PortType, PullPolicy, SandboxMode, SeccompMode};
 use crate::control::format_event_card;
 use crate::freezer::ProcessController;
 use crate::landlock::LandlockPolicy;
@@ -311,6 +311,7 @@ impl<C: ProcessController> Supervisor<C> {
         };
         let seccomp_str = match spec.seccomp {
             SeccompMode::Baseline => "baseline",
+            SeccompMode::Pure => "pure",
             SeccompMode::Off => "off",
         };
         lines.push(format!("sandbox: {sandbox_str}"));
@@ -395,10 +396,26 @@ impl<C: ProcessController> Supervisor<C> {
         }
 
         if !spec.in_ports.is_empty() {
-            lines.push(format!("in_ports: {}", spec.in_ports.join(", ")));
+            let formatted: Vec<String> = spec
+                .in_ports
+                .iter()
+                .map(|p| match spec.in_port_type(p) {
+                    PortType::Any => p.clone(),
+                    ty => format!("{p}:{}", ty.as_str()),
+                })
+                .collect();
+            lines.push(format!("in_ports: {}", formatted.join(", ")));
         }
         if !spec.out_ports.is_empty() {
-            lines.push(format!("out_ports: {}", spec.out_ports.join(", ")));
+            let formatted: Vec<String> = spec
+                .out_ports
+                .iter()
+                .map(|p| match spec.out_port_type(p) {
+                    PortType::Any => p.clone(),
+                    ty => format!("{p}:{}", ty.as_str()),
+                })
+                .collect();
+            lines.push(format!("out_ports: {}", formatted.join(", ")));
         }
         let node_wires: Vec<String> = self
             .wires

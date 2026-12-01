@@ -144,6 +144,13 @@ impl<C: ProcessController> Supervisor<C> {
                     format!("node '{node}' has no declared input port '{port}'"),
                 ));
             }
+            let ptype = self.nodes[idx].spec.in_port_type(&port);
+            if let Err(reason) = ptype.validate_value(&val) {
+                let msg = format!("contract violation: input '{node}.{port}' {reason}");
+                self.record_fault(&node, "contract_error", &msg, Vec::new());
+                self.broadcast_control_events();
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+            }
             queue
                 .entry(start_tag)
                 .or_default()
@@ -296,8 +303,27 @@ impl<C: ProcessController> Supervisor<C> {
                             )));
                         }
                         let mut outputs: BTreeMap<String, String> = BTreeMap::new();
+                        let node_idx = self.lookup(&item.node)?;
                         for (k, v) in &parsed.headers {
                             if let Some(port) = k.strip_prefix("out.") {
+                                // Enforce declared output interface & port contract type!
+                                if !self.nodes[node_idx].spec.out_ports.iter().any(|p| p == port) {
+                                    let msg = format!(
+                                        "contract violation: '{}' emitted undeclared output port '{port}' at tag {tag}",
+                                        item.node
+                                    );
+                                    self.record_fault(&item.node, "contract_error", &msg, Vec::new());
+                                    return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+                                }
+                                let ptype = self.nodes[node_idx].spec.out_port_type(port);
+                                if let Err(reason) = ptype.validate_value(v) {
+                                    let msg = format!(
+                                        "contract violation: output '{}.{port}' {reason} at tag {tag}",
+                                        item.node
+                                    );
+                                    self.record_fault(&item.node, "contract_error", &msg, Vec::new());
+                                    return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+                                }
                                 outputs.insert(port.to_string(), v.clone());
                             }
                         }

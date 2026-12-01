@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::bundle;
+use crate::json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SandboxMode {
@@ -38,8 +39,81 @@ pub enum SeccompMode {
     /// Enforce static Linux `seccomp-bpf` baseline filter blocking high-risk kernel syscalls.
     #[default]
     Baseline,
+    /// Stricter filter for Pure Taut-native components: baseline + no fork/clone, no new sockets,
+    /// and no filesystem mutation syscalls.
+    Pure,
     /// Explicitly disable seccomp-bpf syscall filtering.
     Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortType {
+    /// Unconstrained value (default when no `:type` annotation is provided).
+    #[default]
+    Any,
+    Str,
+    Int,
+    Float,
+    Bool,
+    Json,
+}
+
+impl PortType {
+    pub fn parse(s: &str) -> Result<Self, ParseError> {
+        match s.trim() {
+            "any" => Ok(PortType::Any),
+            "str" | "string" => Ok(PortType::Str),
+            "int" | "i64" => Ok(PortType::Int),
+            "float" | "f64" => Ok(PortType::Float),
+            "bool" => Ok(PortType::Bool),
+            "json" => Ok(PortType::Json),
+            other => Err(ParseError {
+                message: format!(
+                    "unknown port type '{other}' (expected any, str, int, float, bool, or json)"
+                ),
+            }),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PortType::Any => "any",
+            PortType::Str => "str",
+            PortType::Int => "int",
+            PortType::Float => "float",
+            PortType::Bool => "bool",
+            PortType::Json => "json",
+        }
+    }
+
+    pub fn is_wire_compatible(from: PortType, to: PortType) -> bool {
+        from == PortType::Any || to == PortType::Any || from == to
+    }
+
+    pub fn validate_value(&self, val: &str) -> Result<(), String> {
+        match self {
+            PortType::Any | PortType::Str => Ok(()),
+            PortType::Int => val
+                .trim()
+                .parse::<i64>()
+                .map(|_| ())
+                .map_err(|_| format!("expected int, got '{val}'")),
+            PortType::Float => val
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(|_| ())
+                .ok_or_else(|| format!("expected finite float, got '{val}'")),
+            PortType::Bool => match val.trim() {
+                "true" | "false" => Ok(()),
+                _ => Err(format!("expected bool ('true' or 'false'), got '{val}'")),
+            },
+            PortType::Json => json::parse(val.trim())
+                .map(|_| ())
+                .map_err(|e| format!("expected valid json, got '{val}' ({e})")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,10 +205,14 @@ pub struct NodeSpec {
     pub andon_on_reject: bool,
     /// Optional cgroup v2 resource limits (`memory.max`, `pids.max`, `cpu.max`).
     pub limits: ResourceLimits,
-    /// Declared Reactor input ports (`in: a, b`).
+    /// Declared Reactor input ports (`in: a, b` or typed `in: a:int, b:str`).
     pub in_ports: Vec<String>,
-    /// Declared Reactor output ports (`out: y`).
+    /// Declared Reactor output ports (`out: y` or typed `out: sum:int, detail:str`).
     pub out_ports: Vec<String>,
+    /// Optional declared contract types for input ports (missing = `PortType::Any`).
+    pub in_port_types: BTreeMap<String, PortType>,
+    /// Optional declared contract types for output ports (missing = `PortType::Any`).
+    pub out_port_types: BTreeMap<String, PortType>,
     /// Optional smoke-test request card sent by `taut verify` over `SOCK_SEQPACKET`.
     pub verify_card: Option<String>,
     /// Optional expected substring in the `verify_card` reply.
@@ -165,9 +243,19 @@ impl NodeSpec {
             limits: ResourceLimits::default(),
             in_ports: Vec::new(),
             out_ports: Vec::new(),
+            in_port_types: BTreeMap::new(),
+            out_port_types: BTreeMap::new(),
             verify_card: None,
             verify_expect: None,
         }
+    }
+
+    pub fn in_port_type(&self, port: &str) -> PortType {
+        self.in_port_types.get(port).copied().unwrap_or(PortType::Any)
+    }
+
+    pub fn out_port_type(&self, port: &str) -> PortType {
+        self.out_port_types.get(port).copied().unwrap_or(PortType::Any)
     }
 }
 
@@ -281,6 +369,21 @@ impl Canvas {
                     message: format!(
                         "wire references undeclared input port '{}.{}'",
                         w.to_node, w.to_port
+                    ),
+                });
+            }
+            let from_ty = from_spec.out_port_type(&w.from_port);
+            let to_ty = to_spec.in_port_type(&w.to_port);
+            if !PortType::is_wire_compatible(from_ty, to_ty) {
+                return Err(ParseError {
+                    message: format!(
+                        "wire type mismatch: {}.{} ({}) -> {}.{} ({})",
+                        w.from_node,
+                        w.from_port,
+                        from_ty.as_str(),
+                        w.to_node,
+                        w.to_port,
+                        to_ty.as_str()
                     ),
                 });
             }
@@ -518,6 +621,8 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let mut limits = ResourceLimits::default();
     let mut in_ports: Vec<String> = Vec::new();
     let mut out_ports: Vec<String> = Vec::new();
+    let mut in_port_types: BTreeMap<String, PortType> = BTreeMap::new();
+    let mut out_port_types: BTreeMap<String, PortType> = BTreeMap::new();
     let mut verify_card: Option<String> = None;
     let mut verify_expect: Option<String> = None;
 
@@ -615,11 +720,12 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
             "seccomp" => {
                 seccomp = match val {
                     "baseline" => SeccompMode::Baseline,
+                    "pure" => SeccompMode::Pure,
                     "off" => SeccompMode::Off,
                     other => {
                         return Err(ParseError {
                             message: format!(
-                                "invalid seccomp mode '{other}' (expected 'baseline' or 'off')"
+                                "invalid seccomp mode '{other}' (expected 'baseline', 'pure', or 'off')"
                             ),
                         });
                     }
@@ -681,16 +787,30 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
             "in" => {
                 for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
                     let t = tok.trim();
-                    if !t.is_empty() && !in_ports.iter().any(|p| p == t) {
-                        in_ports.push(t.to_string());
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let (port_name, ptype) = parse_typed_port(t)?;
+                    if !in_ports.iter().any(|p| p == port_name) {
+                        in_ports.push(port_name.to_string());
+                    }
+                    if ptype != PortType::Any {
+                        in_port_types.insert(port_name.to_string(), ptype);
                     }
                 }
             }
             "out" => {
                 for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
                     let t = tok.trim();
-                    if !t.is_empty() && !out_ports.iter().any(|p| p == t) {
-                        out_ports.push(t.to_string());
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let (port_name, ptype) = parse_typed_port(t)?;
+                    if !out_ports.iter().any(|p| p == port_name) {
+                        out_ports.push(port_name.to_string());
+                    }
+                    if ptype != PortType::Any {
+                        out_port_types.insert(port_name.to_string(), ptype);
                     }
                 }
             }
@@ -795,6 +915,13 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
             message: format!("node '{name}' sets 'verify_expect' without 'verify_card'"),
         });
     }
+    if seccomp == SeccompMode::Pure && allow_tcp {
+        return Err(ParseError {
+            message: format!(
+                "node '{name}' cannot combine 'seccomp: pure' with 'allow_tcp: true' (pure blocks socket syscalls)"
+            ),
+        });
+    }
 
     Ok(NodeSpec {
         name,
@@ -818,9 +945,26 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         limits,
         in_ports,
         out_ports,
+        in_port_types,
+        out_port_types,
         verify_card,
         verify_expect,
     })
+}
+
+fn parse_typed_port(tok: &str) -> Result<(&str, PortType), ParseError> {
+    if let Some((name, ty_str)) = tok.split_once(':') {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ParseError {
+                message: format!("empty port name in '{tok}'"),
+            });
+        }
+        let ptype = PortType::parse(ty_str)?;
+        Ok((name, ptype))
+    } else {
+        Ok((tok, PortType::Any))
+    }
 }
 
 fn parse_bool(field: &str, val: &str) -> Result<bool, ParseError> {
@@ -999,6 +1143,60 @@ seccomp: off
 
         let bad = Canvas::parse("node: a\ncmd: /bin/true\nsha256: not-a-hash\n");
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn validates_typed_port_wire_contracts_and_pure_seccomp_invariants() {
+        let ok_src = "\
+node: src
+cmd: /bin/true
+in: x:int, flag:bool, cfg:json
+out: y:int
+seccomp: pure
+
+node: dst
+cmd: /bin/true
+in: a:int
+out: msg:str
+
+wire: src.y -> dst.a
+";
+        let c = Canvas::parse(ok_src).expect("valid typed canvas");
+        assert_eq!(c.nodes["src"].seccomp, SeccompMode::Pure);
+        assert_eq!(c.nodes["src"].in_port_type("x"), PortType::Int);
+        assert_eq!(c.nodes["src"].in_port_type("flag"), PortType::Bool);
+        assert_eq!(c.nodes["src"].in_port_type("cfg"), PortType::Json);
+        assert!(PortType::Int.validate_value("42").is_ok());
+        assert!(PortType::Int.validate_value("abc").is_err());
+        assert!(PortType::Bool.validate_value("true").is_ok());
+        assert!(PortType::Bool.validate_value("yes").is_err());
+        assert!(PortType::Json.validate_value(r#"{"k":1}"#).is_ok());
+        assert!(PortType::Json.validate_value("{bad").is_err());
+
+        // Incompatible wire types (str -> int) must fail statically!
+        let mismatch = "\
+node: a
+cmd: /bin/true
+out: out:str
+
+node: b
+cmd: /bin/true
+in: in:int
+
+wire: a.out -> b.in
+";
+        let err = Canvas::parse(mismatch).unwrap_err();
+        assert!(err.message.contains("wire type mismatch"), "{err}");
+
+        // seccomp: pure + allow_tcp: true contradiction must fail statically!
+        let contradiction = "\
+node: a
+cmd: /bin/true
+seccomp: pure
+allow_tcp: true
+";
+        let err2 = Canvas::parse(contradiction).unwrap_err();
+        assert!(err2.message.contains("cannot combine 'seccomp: pure'"), "{err2}");
     }
 
     #[test]

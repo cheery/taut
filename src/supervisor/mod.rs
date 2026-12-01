@@ -1121,10 +1121,10 @@ impl<C: ProcessController> Supervisor<C> {
             cmd.env(k, v);
         }
 
-        let seccomp_baseline = matches!(spec.seccomp, SeccompMode::Baseline);
+        let seccomp_mode = spec.seccomp;
 
         // Put child into its own session/process group, expose child_ctrl_raw, and enact
-        // Landlock + baseline seccomp-bpf before execve (zero child heap allocations).
+        // Landlock + seccomp-bpf (`baseline` or `pure`) before execve (zero child heap allocations).
         unsafe {
             cmd.pre_exec(move || {
                 linux::start_new_session()?;
@@ -1132,8 +1132,10 @@ impl<C: ProcessController> Supervisor<C> {
                 if let Some(ll_fd) = landlock_raw {
                     landlock::enforce_in_pre_exec(ll_fd)?;
                 }
-                if seccomp_baseline {
-                    seccomp::enforce_baseline_in_pre_exec()?;
+                match seccomp_mode {
+                    SeccompMode::Baseline => seccomp::enforce_baseline_in_pre_exec()?,
+                    SeccompMode::Pure => seccomp::enforce_pure_in_pre_exec()?,
+                    SeccompMode::Off => {}
                 }
                 Ok(())
             });

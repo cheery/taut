@@ -122,25 +122,78 @@ const BLOCKED_SYSCALLS: &[u32] = &[
     425, // io_uring_setup
 ];
 
-/// Compile-time static BPF program (lives in `.rodata` — zero allocations in `pre_exec`!).
-const FILTER_LEN: usize = 4 + BLOCKED_SYSCALLS.len() + 1;
+/// Additional syscalls denied by Taut's stricter `seccomp: pure` profile for Pure
+/// Taut-native components (no child process spawning, no new sockets/networking, no FS mutations).
+#[cfg(target_arch = "x86_64")]
+const PURE_EXTRA_SYSCALLS: &[u32] = &[
+    41,  // socket
+    42,  // connect
+    43,  // accept
+    49,  // bind
+    50,  // listen
+    53,  // socketpair
+    56,  // clone
+    57,  // fork
+    58,  // vfork
+    82,  // rename
+    83,  // mkdir
+    84,  // rmdir
+    86,  // link
+    87,  // unlink
+    88,  // symlink
+    90,  // chmod
+    91,  // fchmod
+    92,  // chown
+    258, // mkdirat
+    263, // unlinkat
+    264, // renameat
+    265, // linkat
+    266, // symlinkat
+    268, // fchmodat
+    288, // accept4
+    316, // renameat2
+    322, // execveat
+    435, // clone3
+];
 
-const fn build_baseline_filter() -> [SockFilter; FILTER_LEN] {
-    let mut prog = [bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW); FILTER_LEN];
-    let deny_idx = FILTER_LEN - 1;
-    // 0: load seccomp_data.arch
+#[cfg(target_arch = "aarch64")]
+const PURE_EXTRA_SYSCALLS: &[u32] = &[
+    198, // socket
+    203, // connect
+    202, // accept
+    200, // bind
+    201, // listen
+    199, // socketpair
+    220, // clone
+    34,  // mkdirat
+    35,  // unlinkat
+    38,  // renameat
+    37,  // linkat
+    36,  // symlinkat
+    52,  // fchmod
+    53,  // fchmodat
+    242, // accept4
+    276, // renameat2
+    281, // execveat
+    435, // clone3
+];
+
+/// Compile-time static BPF programs (live in `.rodata` — zero allocations in `pre_exec`!).
+const BASELINE_FILTER_LEN: usize = 4 + BLOCKED_SYSCALLS.len() + 1;
+const PURE_FILTER_LEN: usize = 4 + BLOCKED_SYSCALLS.len() + PURE_EXTRA_SYSCALLS.len() + 1;
+
+const fn build_baseline_filter() -> [SockFilter; BASELINE_FILTER_LEN] {
+    let mut prog = [bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW); BASELINE_FILTER_LEN];
+    let deny_idx = BASELINE_FILTER_LEN - 1;
     prog[0] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH);
-    // 1: if arch == NATIVE_AUDIT_ARCH -> jump to 2, else jump to deny_idx
     prog[1] = bpf_jump(
         BPF_JMP | BPF_JEQ | BPF_K,
         NATIVE_AUDIT_ARCH,
         0,
         (deny_idx - 2) as u8,
     );
-    // 2: load seccomp_data.nr
     prog[2] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR);
 
-    // 3..3+N: compare nr against each blocked syscall; on match jump to deny_idx.
     let mut i = 0;
     while i < BLOCKED_SYSCALLS.len() {
         let pc = 3 + i;
@@ -149,29 +202,59 @@ const fn build_baseline_filter() -> [SockFilter; FILTER_LEN] {
         i += 1;
     }
 
-    // 3+N: allow all other syscalls
     prog[3 + BLOCKED_SYSCALLS.len()] = bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-    // deny_idx: return EPERM
     prog[deny_idx] = bpf_stmt(BPF_RET | BPF_K, RET_EPERM);
     prog
 }
 
-static BASELINE_FILTER: [SockFilter; FILTER_LEN] = build_baseline_filter();
+const fn build_pure_filter() -> [SockFilter; PURE_FILTER_LEN] {
+    let mut prog = [bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW); PURE_FILTER_LEN];
+    let deny_idx = PURE_FILTER_LEN - 1;
+    prog[0] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH);
+    prog[1] = bpf_jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        NATIVE_AUDIT_ARCH,
+        0,
+        (deny_idx - 2) as u8,
+    );
+    prog[2] = bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR);
+
+    let mut i = 0;
+    while i < BLOCKED_SYSCALLS.len() {
+        let pc = 3 + i;
+        let jt = (deny_idx - (pc + 1)) as u8;
+        prog[pc] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, BLOCKED_SYSCALLS[i], jt, 0);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < PURE_EXTRA_SYSCALLS.len() {
+        let pc = 3 + BLOCKED_SYSCALLS.len() + j;
+        let jt = (deny_idx - (pc + 1)) as u8;
+        prog[pc] = bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, PURE_EXTRA_SYSCALLS[j], jt, 0);
+        j += 1;
+    }
+
+    prog[3 + BLOCKED_SYSCALLS.len() + PURE_EXTRA_SYSCALLS.len()] =
+        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    prog[deny_idx] = bpf_stmt(BPF_RET | BPF_K, RET_EPERM);
+    prog
+}
+
+static BASELINE_FILTER: [SockFilter; BASELINE_FILTER_LEN] = build_baseline_filter();
+static PURE_FILTER: [SockFilter; PURE_FILTER_LEN] = build_pure_filter();
 
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
 }
 
-/// Enforce the static baseline `seccomp-bpf` syscall filter in the current process.
-/// Async-signal-safe (zero heap allocations): safe to call inside `CommandExt::pre_exec`.
-pub fn enforce_baseline_in_pre_exec() -> io::Result<()> {
+fn install_filter(filter: &[SockFilter]) -> io::Result<()> {
     let rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
     let prog = SockFprog {
-        len: BASELINE_FILTER.len() as u16,
-        filter: BASELINE_FILTER.as_ptr(),
+        len: filter.len() as u16,
+        filter: filter.as_ptr(),
     };
     let rc = unsafe {
         prctl(
@@ -188,6 +271,18 @@ pub fn enforce_baseline_in_pre_exec() -> io::Result<()> {
     Ok(())
 }
 
+/// Enforce the static baseline `seccomp-bpf` syscall filter in the current process.
+/// Async-signal-safe (zero heap allocations): safe to call inside `CommandExt::pre_exec`.
+pub fn enforce_baseline_in_pre_exec() -> io::Result<()> {
+    install_filter(&BASELINE_FILTER)
+}
+
+/// Enforce the stricter `seccomp: pure` syscall filter (baseline + no fork/clone, no new sockets,
+/// no filesystem mutation syscalls). Async-signal-safe: safe to call inside `CommandExt::pre_exec`.
+pub fn enforce_pure_in_pre_exec() -> io::Result<()> {
+    install_filter(&PURE_FILTER)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,14 +290,19 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn baseline_seccomp_filter_installs_cleanly_in_child() {
-        // Poka-Yoke kernel check: verify prctl(PR_SET_SECCOMP) succeeds in a child process
-        // without breaking normal execve/exit!
+    fn baseline_and_pure_seccomp_filters_install_cleanly_in_child() {
         let mut cmd = Command::new("/bin/true");
         unsafe {
             cmd.pre_exec(|| enforce_baseline_in_pre_exec());
         }
-        let status = cmd.status().expect("spawn /bin/true under seccomp-bpf");
-        assert!(status.success(), "child under seccomp-bpf failed: {status}");
+        let status = cmd.status().expect("spawn /bin/true under baseline seccomp");
+        assert!(status.success(), "child under baseline seccomp failed: {status}");
+
+        let mut cmd2 = Command::new("/bin/true");
+        unsafe {
+            cmd2.pre_exec(|| enforce_pure_in_pre_exec());
+        }
+        let status2 = cmd2.status().expect("spawn /bin/true under pure seccomp");
+        assert!(status2.success(), "child under pure seccomp failed: {status2}");
     }
 }
