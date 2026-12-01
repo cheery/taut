@@ -103,3 +103,12 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - Reusable [`src/bin/taut_shim.rs`](src/bin/taut_shim.rs) keeping Taut core strictly Taut-native while adapting unmodified Linux CLI tools (`exec`) and TCP daemons (`daemon --ready-tcp`).
 - **Kernel Poka-Yoke finding**: Subprocesses spawned *inside* an already-Landlocked component (like `taut_shim` calling `Stdio::null()`) open `/dev/null`, which failed with `EACCES (13)` until `/dev/null` was added to `LandlockPolicy::for_component`. Verified Landlock inherits transparently across `fork`/`exec` into unmodified `/bin/sh` and `/usr/bin/python3`.
 - **Test suite**: 26/26 passing (11 unit + 15 real-process integration tests), zero external crates, zero warnings.
+
+## 2026-12-01 — Session 1 (cont.): P2.3 Verified (`taut_mcp` MCP Bridge)
+
+- **What we built**: Zero-dep RFC 8259 JSON parser/serializer ([`src/json.rs`](src/json.rs)) + MCP stdio JSON-RPC 2.0 server ([`src/bin/taut_mcp.rs`](src/bin/taut_mcp.rs)) over Taut's `SOCK_SEQPACKET` control socket.
+- **Key Poka-Yoke design choices**:
+  - `taut_step` wraps `TX_BEGIN → PULL/call → auto TX_COMMIT (on ok) or auto TX_ROLLBACK (on failure)` into a single atomic MCP tool call so failed agent commands never leave dirty workspace state behind.
+  - Agents get `taut_andon` and `taut_andon_pull` (can stop the line and call the human), but intentionally do **not** get `taut_andon_clear` — clearing an Andon halt remains a human-only host CLI action.
+  - `tools/list` re-serializes the manifest through `json::parse(...).to_json_string()` to guarantee strict single-line newline-delimited MCP framing.
+- **Test suite**: 28/28 passing (12 unit + 16 real-process integration tests), zero external crates, zero warnings.

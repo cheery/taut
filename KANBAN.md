@@ -12,19 +12,20 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — P2.2 verified; ready to commit and pull P2.3.)*
+*(Empty — P2.3 `taut_mcp` verified; ready to commit and choose next slice.)*
 
 ---
 
-## Ready (Next Pull — Phase 2 Track A→B)
+## Ready (Next Pull — Phase 2+)
 
-- [ ] **P2.3 — Real-World AI / Tool Bridge (MCP / Agent Step Runner)**: Thin stdio JSON-RPC / MCP server component (`taut_mcp` or `taut_agent_bridge`) sitting cleanly on top of `taut daemon`'s `SOCK_SEQPACKET` control socket so external AI agents can run transactional, Landlock-confined, Andon-gated steps directly on a Taut Canvas.
 - [ ] **P2.4 — Multi-Node Atomic Transactions**: Subgraph `TX_BEGIN`/`TX_ROLLBACK` across multiple Local-Stateful nodes simultaneously.
+- [ ] **P2.5 — Lingua Franca Reactor Ports & Logical Time (Track C)**: Explicit `in:`/`out:` ports on Canvas cards, superdense logical tags `(t, m)` in `SOCK_SEQPACKET` headers, and deterministic diamond-graph replay.
 
 ---
 
 ## Done (Verified)
 
+- [x] **P2.3 — Real-World AI / Tool Bridge (`taut_mcp`)**: Added zero-dep RFC 8259 JSON parser/serializer ([`src/json.rs`](src/json.rs)) and spec-compliant MCP stdio JSON-RPC 2.0 server ([`src/bin/taut_mcp.rs`](src/bin/taut_mcp.rs)) exposing 15 Lean tools (`taut_step` atomic Poka-Yoke auto-commit/auto-rollback, `taut_call`, `taut_status`, `taut_graph`, `taut_pin`/`unpin`, `taut_tx_*`, `taut_snapshot`/`restore`, `taut_andon`/`andon_pull`, `taut_events`) with human-only `andon-clear`. Verified 28/28 tests including [`tests/p2_3_mcp_bridge.rs`](tests/p2_3_mcp_bridge.rs).
 - [x] **P2.2 — `taut-shim` Adapter Component & External `taut call`**: Added zero-blocking external capability `PULL` (`SCM_RIGHTS` over control socket), `taut call <node> <card>` CLI, `/dev/null` Landlock baseline for subprocess spawning, and reusable [`src/bin/taut_shim.rs`](src/bin/taut_shim.rs) (`exec` structured command runner + `daemon` TCP-readiness wrapper). Verified 26/26 tests including [`tests/p2_2_taut_shim.rs`](tests/p2_2_taut_shim.rs).
 - [x] **P2.1 — Rootless cgroup v2 Resource Budgets & OOM→Andon**: Upgraded [`CgroupV2Controller`](src/freezer.rs) to migrate supervisor into `taut-supervisor/` ("no internal processes" rule), enable `+cpu +memory +pids`, apply `memory.max` (+ `memory.swap.max = 0`), `pids.max`, and `cpu.max` before attaching PIDs, expose `memory_current` in `STATUS`, and detect `memory.events` (`oom_kill`) → `OomKilled` + automatic Andon halt. Verified 24/24 tests including [`tests/p2_1_resource_budgets.rs`](tests/p2_1_resource_budgets.rs) + live Ubuntu OOM test.
 - [x] **ADR 0003 — Phase 2 Direction (Track A→B)**: Recorded [`0003-phase2-resource-budgets-and-shim-boundary.md`](docs/decisions/0003-phase2-resource-budgets-and-shim-boundary.md).
