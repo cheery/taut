@@ -18,7 +18,7 @@ Taut starts as a lightweight user-space supervisor daemon on standard Linux rath
 
 ## Status
 
-**Phase 1 — Spike 4 Complete (Pull Canvas Daemon + Landlock ABI 8 + Control Plane + Transactional State Snapshots & Kaizen Journal).**
+**Phase 1 — Spike 5 Complete (Multi-Hop Pull DAG, Cycle Guard, Landlock ABI 8, Control Plane, Transactional Snapshots & Kaizen Journal).**
 v1 leads with a **strictly rootless Canvas Supervisor in Rust** for Taut-native components (see [`docs/decisions/0001-v1-scope-canvas-supervisor.md`](docs/decisions/0001-v1-scope-canvas-supervisor.md) and [`0002-state-and-effect-boundaries.md`](docs/decisions/0002-state-and-effect-boundaries.md)). Active work and next pull live in [`KANBAN.md`](KANBAN.md).
 
 ### Quick Demo
@@ -27,19 +27,17 @@ v1 leads with a **strictly rootless Canvas Supervisor in Rust** for Taut-native 
 cargo test
 cargo build
 
-# Terminal 1 — Live Canvas daemon with real rootless cgroup.freeze, Landlock, Kaizen log & snapshots:
+# Terminal 1 — 3-hop DAG (entry -> relay -> store) with real rootless cgroup.freeze + Landlock ABI 8:
 systemd-run --user --scope -p Delegate=yes -- \
-  ./target/debug/taut daemon examples/live.canvas \
-  --sock /tmp/taut-live.sock --log /tmp/taut-kaizen.log --snapshots /tmp/taut-snaps
+  ./target/debug/taut daemon examples/chain.canvas \
+  --sock /tmp/taut-chain.sock --log /tmp/taut-kaizen.log --snapshots /tmp/taut-snaps
 
-# Terminal 2 — Inspect, transact, roll back, and time-travel:
-./target/debug/taut tx-begin store --sock /tmp/taut-live.sock
-./target/debug/taut pin worker --sock /tmp/taut-live.sock
-./target/debug/taut status --sock /tmp/taut-live.sock
-./target/debug/taut unpin worker --sock /tmp/taut-live.sock
-./target/debug/taut tx-rollback store --sock /tmp/taut-live.sock
+# Terminal 2 — Pin root, inspect topological DAG, transact/rollback, and watch transitive GC:
+./target/debug/taut pin entry --sock /tmp/taut-chain.sock
+./target/debug/taut graph --sock /tmp/taut-chain.sock
+./target/debug/taut unpin entry --sock /tmp/taut-chain.sock
 ./target/debug/taut journal /tmp/taut-kaizen.log
-./target/debug/taut shutdown --sock /tmp/taut-live.sock
+./target/debug/taut shutdown --sock /tmp/taut-chain.sock
 ```
 
 ## Repository Map

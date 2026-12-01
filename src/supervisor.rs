@@ -50,6 +50,7 @@ pub enum SupervisorEvent {
     Spawned { node: String, pid: u32 },
     Confined { node: String, pid: u32, state_dir: Option<PathBuf> },
     PullGranted { from: String, to: String, lease_id: u64 },
+    PullRejected { from: String, to: String, reason: String },
     LeaseReleased { from: String, to: String, lease_id: u64 },
     Frozen { node: String, pid: u32 },
     Thawed { node: String, pid: u32 },
@@ -504,6 +505,93 @@ impl<C: ProcessController> Supervisor<C> {
         cards.join("\n\n")
     }
 
+    /// Render the live Canvas dependency graph in Reactor topological order (`level: 0` leaves first).
+    pub fn format_graph_cards(&self) -> String {
+        let mut canvas_view = Canvas::new();
+        for node in &self.nodes {
+            canvas_view.add_node(node.spec.clone());
+        }
+        let levels = canvas_view.validate().unwrap_or_default();
+
+        // Build active outgoing pull adjacency from live kernel leases.
+        let mut active_out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (to_idx, node) in self.nodes.iter().enumerate() {
+            for lease in &node.inbound_leases {
+                if let Some(&from_idx) = self.index.get(&lease.from) {
+                    active_out.entry(from_idx).or_default().push(to_idx);
+                }
+            }
+        }
+
+        // Compute GC reachability from pinned root nodes over active pull edges.
+        let mut reachable = vec![false; self.nodes.len()];
+        let mut stack: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.pinned.then_some(i))
+            .collect();
+        while let Some(cur) = stack.pop() {
+            if reachable[cur] {
+                continue;
+            }
+            reachable[cur] = true;
+            if let Some(nexts) = active_out.get(&cur) {
+                for &nxt in nexts {
+                    if !reachable[nxt] {
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+
+        // Sort nodes deterministically by (topological_level, name).
+        let mut order: Vec<(usize, &str, usize)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let lvl = levels.get(&n.spec.name).copied().unwrap_or(0);
+                (lvl, n.spec.name.as_str(), i)
+            })
+            .collect();
+        order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+        let mut cards = Vec::with_capacity(order.len());
+        for (lvl, _, idx) in order {
+            let node = &self.nodes[idx];
+            let declared = match &node.spec.pulls {
+                None => "any".to_string(),
+                Some(v) if v.is_empty() => "none".to_string(),
+                Some(v) => v.join(", "),
+            };
+            let active = match active_out.get(&idx) {
+                Some(targets) if !targets.is_empty() => {
+                    let mut names: Vec<&str> = targets
+                        .iter()
+                        .map(|&t| self.nodes[t].spec.name.as_str())
+                        .collect();
+                    names.sort();
+                    names.dedup();
+                    names.join(", ")
+                }
+                _ => "none".to_string(),
+            };
+            cards.push(format!(
+                "node: {}\nlevel: {}\ngc_root: {}\ngc_reachable: {}\ndeclared_pulls: {}\nactive_pulls: {}\ninbound_leases: {}",
+                node.spec.name,
+                lvl,
+                node.pinned,
+                reachable[idx],
+                declared,
+                active,
+                node.inbound_leases.len()
+            ));
+        }
+
+        cards.join("\n\n")
+    }
+
     /// Render all recorded session events as blank-line-separated plain-text cards.
     pub fn format_events_cards(&self) -> String {
         if self.events.is_empty() {
@@ -710,6 +798,8 @@ impl<C: ProcessController> Supervisor<C> {
 
         let reply = if cmd == "STATUS" {
             self.format_status_cards()
+        } else if cmd == "GRAPH" {
+            self.format_graph_cards()
         } else if cmd == "EVENTS" {
             self.format_events_cards()
         } else if cmd == "SHUTDOWN" {
@@ -1071,17 +1161,51 @@ impl<C: ProcessController> Supervisor<C> {
             Some(f) => f.as_raw_fd(),
             None => return Ok(()),
         };
+        let from_name = self.nodes[from_idx].spec.name.clone();
+
+        // 1. Enforce declared capability pull whitelist (if specified in Canvas manifest).
+        if let Some(ref allowed) = self.nodes[from_idx].spec.pulls
+            && !allowed.iter().any(|t| t == target_name)
+        {
+            let reason =
+                format!("pull denied by manifest: {from_name} may not pull {target_name}");
+            let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
+            self.events.push(SupervisorEvent::PullRejected {
+                from: from_name,
+                to: target_name.to_string(),
+                reason,
+            });
+            return Ok(());
+        }
+
         let Some(&target_idx) = self.index.get(target_name) else {
-            let _ = linux::send_text(from_ctrl, &format!("ERR unknown node {target_name}"));
+            let reason = format!("unknown node {target_name}");
+            let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
+            self.events.push(SupervisorEvent::PullRejected {
+                from: from_name,
+                to: target_name.to_string(),
+                reason,
+            });
             return Ok(());
         };
+
+        // 2. Runtime DAG cycle guard: prevent refcount GC deadlocks (A -> B -> ... -> A).
+        if let Some(cycle_path) = self.detect_runtime_cycle(from_idx, target_idx) {
+            let reason = format!("cycle detected: {}", cycle_path.join(" -> "));
+            let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
+            self.events.push(SupervisorEvent::PullRejected {
+                from: from_name,
+                to: target_name.to_string(),
+                reason,
+            });
+            return Ok(());
+        }
 
         let (data_a, data_b) = linux::seqpacket_pair()?;
         let (lease_r, lease_w) = linux::lease_pipe()?;
 
         let lease_id = self.next_lease_id;
         self.next_lease_id += 1;
-        let from_name = self.nodes[from_idx].spec.name.clone();
         let to_name = self.nodes[target_idx].spec.name.clone();
 
         // Register demand BEFORE reconciling so target spawns or thaws cleanly.
@@ -1152,6 +1276,38 @@ impl<C: ProcessController> Supervisor<C> {
         Ok(())
     }
 
+    /// Check if adding active edge `from_idx -> target_idx` creates a cycle in the live lease DAG.
+    /// Returns `Some(path)` describing the cycle if `from_idx` is reachable from `target_idx`.
+    fn detect_runtime_cycle(&self, from_idx: usize, target_idx: usize) -> Option<Vec<String>> {
+        if from_idx == target_idx {
+            let n = self.nodes[from_idx].spec.name.clone();
+            return Some(vec![n.clone(), n]);
+        }
+
+        // Build active outgoing edges from live inbound leases.
+        let mut out: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
+        for (to_i, node) in self.nodes.iter().enumerate() {
+            for lease in &node.inbound_leases {
+                if let Some(&f_i) = self.index.get(&lease.from) {
+                    out[f_i].push(to_i);
+                }
+            }
+        }
+
+        // DFS from `target_idx` searching for `from_idx`.
+        let mut visited = vec![false; self.nodes.len()];
+        let mut path = vec![from_idx, target_idx];
+        if dfs_find_target(target_idx, from_idx, &out, &mut visited, &mut path) {
+            Some(
+                path.into_iter()
+                    .map(|i| self.nodes[i].spec.name.clone())
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn drop_lease(&mut self, target_idx: usize, lease_id: u64) -> io::Result<()> {
         if let Some(pos) = self.nodes[target_idx]
             .inbound_leases
@@ -1209,4 +1365,25 @@ impl<C: ProcessController> Drop for Supervisor<C> {
     fn drop(&mut self) {
         let _ = self.shutdown_all();
     }
+}
+
+fn dfs_find_target(
+    cur: usize,
+    goal: usize,
+    out: &[Vec<usize>],
+    visited: &mut [bool],
+    path: &mut Vec<usize>,
+) -> bool {
+    if visited[cur] {
+        return false;
+    }
+    visited[cur] = true;
+    for &nxt in &out[cur] {
+        path.push(nxt);
+        if nxt == goal || dfs_find_target(nxt, goal, out, visited, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
 }

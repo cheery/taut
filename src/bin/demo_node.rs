@@ -37,6 +37,13 @@ fn main() -> io::Result<()> {
     match args[1].as_str() {
         "service" => run_service(client),
         "stateful-service" => run_stateful_service(client),
+        "relay" => {
+            if args.len() < 3 {
+                eprintln!("usage: demo_node relay <downstream_target>");
+                std::process::exit(2);
+            }
+            run_relay(client, &args[2])
+        }
         "client" => {
             if args.len() < 4 {
                 eprintln!("usage: demo_node client <target> <oneshot|hold> [out_file]");
@@ -161,6 +168,90 @@ fn run_stateful_service(client: TautClient) -> io::Result<()> {
                         }
                     } else {
                         format!("ERR unknown command '{cmd}'")
+                    };
+                    let _ = linux::send_text(fd, &reply);
+                }
+            }
+        }
+        for i in closed.into_iter().rev() {
+            peers.swap_remove(i);
+        }
+    }
+    Ok(())
+}
+
+/// Multi-hop relay component: lazily pulls `downstream` on demand, forwards cards, and
+/// supports `try-pull <target>` / `forward <cmd>` for cycle-guard and ACL tests.
+fn run_relay(client: TautClient, downstream: &str) -> io::Result<()> {
+    let pid = std::process::id();
+    let mut peers: Vec<OwnedFd> = Vec::new();
+    let mut downstream_handle: Option<taut::client::CapabilityHandle> = None;
+
+    loop {
+        let mut pfds = Vec::with_capacity(1 + peers.len());
+        pfds.push(PollFd {
+            fd: client.ctrl_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        });
+        for p in &peers {
+            pfds.push(PollFd {
+                fd: p.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            });
+        }
+
+        linux::poll_fds(&mut pfds, -1)?;
+
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+            match client.accept()? {
+                None => break,
+                Some((_caller, data_fd)) => peers.push(data_fd),
+            }
+        }
+
+        let mut closed = Vec::new();
+        for (i, pfd) in pfds[1..].iter().enumerate() {
+            if pfd.revents == 0 {
+                continue;
+            }
+            let fd = peers[i].as_raw_fd();
+            match linux::recv_packet_with_fds(fd)? {
+                None => closed.push(i),
+                Some((bytes, _fds)) => {
+                    let cmd = String::from_utf8_lossy(&bytes);
+                    let cmd = cmd.trim();
+
+                    let reply = if let Some(target) = cmd.strip_prefix("try-pull ") {
+                        match client.pull(target.trim()) {
+                            Ok(h) => {
+                                drop(h);
+                                format!("OK pulled {}", target.trim())
+                            }
+                            Err(e) => format!("DENIED {e}"),
+                        }
+                    } else {
+                        let forward_payload = cmd.strip_prefix("forward ").unwrap_or(cmd);
+                        if downstream_handle.is_none() {
+                            match client.pull(downstream) {
+                                Ok(h) => downstream_handle = Some(h),
+                                Err(e) => {
+                                    let _ = linux::send_text(fd, &format!("DENIED {e}"));
+                                    continue;
+                                }
+                            }
+                        }
+                        let h = downstream_handle.as_ref().unwrap();
+                        if let Err(e) = h.send_card(forward_payload) {
+                            format!("ERR forward send: {e}")
+                        } else {
+                            match h.recv_card() {
+                                Ok(Some(sub)) => format!("via={pid} | {sub}"),
+                                Ok(None) => "ERR downstream eof".to_string(),
+                                Err(e) => format!("ERR forward recv: {e}"),
+                            }
+                        }
                     };
                     let _ = linux::send_text(fd, &reply);
                 }

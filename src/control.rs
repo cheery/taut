@@ -47,6 +47,9 @@ pub fn format_event_card(seq: usize, ev: &SupervisorEvent) -> String {
         SupervisorEvent::PullGranted { from, to, lease_id } => {
             format!("seq: {seq}\nevent: pull_granted\nfrom: {from}\nto: {to}\nlease_id: {lease_id}")
         }
+        SupervisorEvent::PullRejected { from, to, reason } => {
+            format!("seq: {seq}\nevent: pull_rejected\nfrom: {from}\nto: {to}\nreason: {reason}")
+        }
         SupervisorEvent::LeaseReleased { from, to, lease_id } => {
             format!(
                 "seq: {seq}\nevent: lease_released\nfrom: {from}\nto: {to}\nlease_id: {lease_id}"

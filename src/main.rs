@@ -45,6 +45,7 @@ fn main() -> io::Result<()> {
             })
         }
         Some("status") => run_simple_cmd(&args[2..], "STATUS"),
+        Some("graph") => run_simple_cmd(&args[2..], "GRAPH"),
         Some("events") => run_simple_cmd(&args[2..], "EVENTS"),
         Some("shutdown") => run_simple_cmd(&args[2..], "SHUTDOWN"),
         Some("pin") => {
@@ -132,7 +133,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
-    eprintln!("  taut status | events | watch | shutdown [--sock <path>]");
+    eprintln!("  taut status | graph | events | watch | shutdown [--sock <path>]");
     eprintln!("  taut pin <node> | unpin <node> | reload <canvas_file> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <node> | tx-commit <node> | tx-rollback <node> [--sock <path>]");

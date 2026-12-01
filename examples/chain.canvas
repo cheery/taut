@@ -1,0 +1,28 @@
+# Taut Spike 5 — 3-Hop Transitive Pull DAG (entry -> relay -> store)
+#
+# Run with real rootless cgroup.freeze + Landlock ABI 8:
+#   systemd-run --user --scope -p Delegate=yes -- \
+#     ./target/debug/taut daemon examples/chain.canvas --sock /tmp/taut-chain.sock
+#
+# Then in another terminal:
+#   ./target/debug/taut pin entry --sock /tmp/taut-chain.sock
+#   ./target/debug/taut graph --sock /tmp/taut-chain.sock
+#   ./target/debug/taut unpin entry --sock /tmp/taut-chain.sock
+#   ./target/debug/taut shutdown --sock /tmp/taut-chain.sock
+
+node: store
+cmd: ./target/debug/demo_node stateful-service
+state_dir: /tmp/taut-chain-state
+pulls: none
+cooldown_ms: 1500
+
+node: relay
+cmd: ./target/debug/demo_node relay store
+pulls: store
+cooldown_ms: 800
+
+node: entry
+cmd: ./target/debug/demo_node client relay hold
+pulls: relay
+pinned: false
+cooldown_ms: 0

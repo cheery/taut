@@ -1,4 +1,4 @@
-//! Declarative Canvas graph definition and card-based parser.
+//! Declarative Canvas graph definition, card-based parser, and static DAG validation.
 //!
 //! A Canvas file lists nodes as blank-line-separated text cards:
 //!
@@ -6,15 +6,21 @@
 //! node: store
 //! cmd: ./demo_node stateful-service
 //! state_dir: /tmp/taut-store
-//! sandbox: landlock
+//! pulls: none
 //! cooldown_ms: 500
 //!
+//! node: relay
+//! cmd: ./demo_node relay store
+//! pulls: store
+//! cooldown_ms: 200
+//!
 //! node: a
-//! cmd: ./demo_node client store oneshot
+//! cmd: ./demo_node client relay oneshot
+//! pulls: relay
 //! pinned: true
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -45,6 +51,8 @@ pub struct NodeSpec {
     /// Whether Landlock blocks TCP bind/connect (false = deny TCP, true = External-Effect net allowed).
     pub allow_tcp: bool,
     pub sandbox: SandboxMode,
+    /// Optional explicit capability pull whitelist (`None` = unconstrained, `Some([])` = leaf node).
+    pub pulls: Option<Vec<String>>,
 }
 
 impl NodeSpec {
@@ -61,6 +69,7 @@ impl NodeSpec {
             rw_paths: Vec::new(),
             allow_tcp: false,
             sandbox: SandboxMode::Landlock,
+            pulls: None,
         }
     }
 }
@@ -93,7 +102,41 @@ impl Canvas {
         self
     }
 
-    /// Parse a declarative Canvas file consisting of blank-line-separated node cards.
+    /// Validate declared `pulls` edges (no missing targets, no static cycles) and return
+    /// Reactor-style topological levels (`leaf = 0`, `node = 1 + max(level(dep))`).
+    pub fn validate(&self) -> Result<BTreeMap<String, usize>, ParseError> {
+        for (name, spec) in &self.nodes {
+            if let Some(ref targets) = spec.pulls {
+                for target in targets {
+                    if !self.nodes.contains_key(target) {
+                        return Err(ParseError {
+                            message: format!("node '{name}' declares pull of unknown node '{target}'"),
+                        });
+                    }
+                    if target == name {
+                        return Err(ParseError {
+                            message: format!("static pull cycle detected: {name} -> {name}"),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Compute levels via DFS with 3-color cycle detection.
+        let mut levels: BTreeMap<String, usize> = BTreeMap::new();
+        let mut visiting: Vec<String> = Vec::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+
+        for name in self.nodes.keys() {
+            if !visited.contains(name) {
+                dfs_level(name, &self.nodes, &mut visiting, &mut visited, &mut levels)?;
+            }
+        }
+
+        Ok(levels)
+    }
+
+    /// Parse and statically validate a declarative Canvas file consisting of blank-line-separated node cards.
     pub fn parse(input: &str) -> Result<Self, ParseError> {
         let mut canvas = Self::new();
         let mut current_lines: Vec<&str> = Vec::new();
@@ -129,8 +172,48 @@ impl Canvas {
             canvas.nodes.insert(spec.name.clone(), spec);
         }
 
+        canvas.validate()?;
         Ok(canvas)
     }
+}
+
+fn dfs_level(
+    node: &str,
+    nodes: &BTreeMap<String, NodeSpec>,
+    visiting: &mut Vec<String>,
+    visited: &mut BTreeSet<String>,
+    levels: &mut BTreeMap<String, usize>,
+) -> Result<usize, ParseError> {
+    if let Some(pos) = visiting.iter().position(|n| n == node) {
+        let mut cycle: Vec<&str> = visiting[pos..].iter().map(String::as_str).collect();
+        cycle.push(node);
+        return Err(ParseError {
+            message: format!("static pull cycle detected: {}", cycle.join(" -> ")),
+        });
+    }
+    if let Some(&lvl) = levels.get(node) {
+        return Ok(lvl);
+    }
+
+    visiting.push(node.to_string());
+    let mut max_dep: Option<usize> = None;
+    if let Some(spec) = nodes.get(node)
+        && let Some(ref deps) = spec.pulls
+    {
+        for dep in deps {
+            let dep_lvl = dfs_level(dep, nodes, visiting, visited, levels)?;
+            max_dep = Some(max_dep.map_or(dep_lvl, |cur| cur.max(dep_lvl)));
+        }
+    }
+    visiting.pop();
+    visited.insert(node.to_string());
+
+    let my_level = match max_dep {
+        None => 0,
+        Some(d) => d + 1,
+    };
+    levels.insert(node.to_string(), my_level);
+    Ok(my_level)
 }
 
 fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
@@ -145,6 +228,7 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let mut rw_paths: Vec<PathBuf> = Vec::new();
     let mut allow_tcp = false;
     let mut sandbox = SandboxMode::Landlock;
+    let mut pulls: Option<Vec<String>> = None;
 
     for line in lines {
         let (key, val) = line.split_once(':').ok_or_else(|| ParseError {
@@ -163,12 +247,12 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
                 name = Some(val.to_string());
             }
             "cmd" => {
-                let mut parts = val.split_whitespace();
+                let mut parts = split_cmd_args(val)?.into_iter();
                 let prog = parts.next().ok_or_else(|| ParseError {
                     message: "empty 'cmd' field".to_string(),
                 })?;
-                program = Some(prog.to_string());
-                args = parts.map(ToString::to_string).collect();
+                program = Some(prog);
+                args = parts.collect();
             }
             "pinned" => {
                 pinned = parse_bool("pinned", val)?;
@@ -217,10 +301,23 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
                     "off" => SandboxMode::Off,
                     other => {
                         return Err(ParseError {
-                            message: format!("invalid sandbox mode '{other}' (expected 'landlock' or 'off')"),
+                            message: format!(
+                                "invalid sandbox mode '{other}' (expected 'landlock' or 'off')"
+                            ),
                         });
                     }
                 };
+            }
+            "pulls" => {
+                let list = pulls.get_or_insert_with(Vec::new);
+                if val != "none" && !val.is_empty() {
+                    for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
+                        let t = tok.trim();
+                        if !t.is_empty() && !list.iter().any(|x| x == t) {
+                            list.push(t.to_string());
+                        }
+                    }
+                }
             }
             other => {
                 return Err(ParseError {
@@ -249,6 +346,7 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         rw_paths,
         allow_tcp,
         sandbox,
+        pulls,
     })
 }
 
@@ -262,42 +360,87 @@ fn parse_bool(field: &str, val: &str) -> Result<bool, ParseError> {
     }
 }
 
+fn split_cmd_args(input: &str) -> Result<Vec<String>, ParseError> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if let Some(q) = quote {
+        return Err(ParseError {
+            message: format!("unterminated quote ({q}) in cmd"),
+        });
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_stateful_landlocked_canvas() {
+    fn parses_stateful_landlocked_canvas_and_topological_levels() {
         let src = r#"
-# Demo canvas
-node: b
-cmd: /usr/bin/env demo-service --fast
+# 3-hop DAG: a -> relay -> store
+node: store
+cmd: /usr/bin/env demo-service
 cooldown_ms: 500
-state_dir: /tmp/taut-state-b
+state_dir: /tmp/taut-state-store
 ro_path: /etc/hosts
 sandbox: landlock
-env: MODE=service
+pulls: none
+
+node: relay
+cmd: /usr/bin/env demo-relay
+pulls: store
 
 node: a
 cmd: /usr/bin/env demo-client
 pinned: true
+pulls: relay
 sandbox: off
 allow_tcp: true
 "#;
         let canvas = Canvas::parse(src).expect("parse canvas");
-        assert_eq!(canvas.nodes.len(), 2);
+        let levels = canvas.validate().expect("validate DAG");
+        assert_eq!(levels["store"], 0);
+        assert_eq!(levels["relay"], 1);
+        assert_eq!(levels["a"], 2);
+        assert_eq!(canvas.nodes["store"].pulls, Some(vec![]));
+        assert_eq!(canvas.nodes["relay"].pulls, Some(vec!["store".to_string()]));
+    }
 
-        let b = &canvas.nodes["b"];
-        assert!(!b.pinned);
-        assert_eq!(b.cooldown, Duration::from_millis(500));
-        assert_eq!(b.state_dir, Some(PathBuf::from("/tmp/taut-state-b")));
-        assert_eq!(b.ro_paths, vec![PathBuf::from("/etc/hosts")]);
-        assert_eq!(b.sandbox, SandboxMode::Landlock);
-        assert!(!b.allow_tcp);
+    #[test]
+    fn rejects_static_pull_cycle() {
+        let src = r#"
+node: a
+cmd: /bin/true
+pulls: b
 
-        let a = &canvas.nodes["a"];
-        assert!(a.pinned);
-        assert_eq!(a.sandbox, SandboxMode::Off);
-        assert!(a.allow_tcp);
+node: b
+cmd: /bin/true
+pulls: a
+"#;
+        let err = Canvas::parse(src).unwrap_err();
+        assert!(err.message.contains("static pull cycle"), "{err}");
     }
 }

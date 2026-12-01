@@ -62,3 +62,9 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - Restoring a snapshot always stops & reaps any live instance first so stale in-memory state cannot overwrite restored disk state, and uses sibling staging + directory rename swap so failed restores never corrupt existing state.
   - Active transactions enforce WIP=1 per node (`tx_begin` rejects overlapping dirty transactions).
 - **Test suite**: 15/15 passing (8 unit + 7 real-process integration tests) in ~1.65s with zero external crates.
+
+## 2026-12-01 — Session 1 (cont.): Spike 5 Verified (Multi-Hop DAG, Cycle Guard & Reactor Levels)
+
+- **What we built**: Static DAG validation + Reactor-style topological levels (`pulls:` field + quoted `cmd:` args in [`src/canvas.rs`](src/canvas.rs)), runtime active-lease cycle detection (`detect_runtime_cycle`), manifest capability pull ACLs (`pulls: none` / whitelist), `PullRejected` events, `GRAPH` (`taut graph`) view sorted by `(level, name)`, `demo_node relay`, and [`examples/chain.canvas`](examples/chain.canvas).
+- **Test hygiene lesson**: In integration tests using a `Drop` guard that sends `SHUTDOWN` over a Unix socket inside a temp dir, always `drop(daemon)` *before* `fs::remove_dir_all(&root)` — removing the dir first unlinks the socket and causes `Drop` to block on `child.wait()`. Added a 2s bounded kill fallback in `DaemonGuard` as defensive Poka-Yoke.
+- **Test suite**: 18/18 passing (9 unit + 9 real-process integration tests) in ~0.38s for Spike 5, zero external crates, zero warnings.
