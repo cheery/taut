@@ -106,16 +106,31 @@ fn main() -> io::Result<()> {
             run_simple_cmd(&args[4..], &format!("RESTORE {node} {snap_id}"))
         }
         Some("tx-begin") => {
-            let node = require_arg(&args, 2, "taut tx-begin <node> [--sock <path>]")?;
-            run_simple_cmd(&args[3..], &format!("TX_BEGIN {node}"))
+            let mut nodes = Vec::new();
+            let mut idx = 2usize;
+            while idx < args.len() && !args[idx].starts_with("--") {
+                nodes.push(args[idx].as_str());
+                idx += 1;
+            }
+            if nodes.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: taut tx-begin <node1> [node2 ...] [--sock <path>]",
+                ));
+            }
+            run_simple_cmd(&args[idx..], &format!("TX_BEGIN {}", nodes.join(" ")))
+        }
+        Some("tx-begin-subgraph") => {
+            let root = require_arg(&args, 2, "taut tx-begin-subgraph <root_node> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("TX_BEGIN_SUBGRAPH {root}"))
         }
         Some("tx-commit") => {
-            let node = require_arg(&args, 2, "taut tx-commit <node> [--sock <path>]")?;
-            run_simple_cmd(&args[3..], &format!("TX_COMMIT {node}"))
+            let target = require_arg(&args, 2, "taut tx-commit <node|tx_id> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("TX_COMMIT {target}"))
         }
         Some("tx-rollback") => {
-            let node = require_arg(&args, 2, "taut tx-rollback <node> [--sock <path>]")?;
-            run_simple_cmd(&args[3..], &format!("TX_ROLLBACK {node}"))
+            let target = require_arg(&args, 2, "taut tx-rollback <node|tx_id> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("TX_ROLLBACK {target}"))
         }
         Some("watch") => {
             let sock = sock_from_args(&args[2..]);
@@ -171,7 +186,7 @@ fn print_usage() {
     eprintln!("  taut status | graph | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
     eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | reload <canvas_file> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
-    eprintln!("  taut tx-begin <node> | tx-commit <node> | tx-rollback <node> [--sock <path>]");
+    eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
     eprintln!("  taut journal <log_file>");
 }
 

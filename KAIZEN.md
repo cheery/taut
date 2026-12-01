@@ -112,3 +112,9 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - Agents get `taut_andon` and `taut_andon_pull` (can stop the line and call the human), but intentionally do **not** get `taut_andon_clear` — clearing an Andon halt remains a human-only host CLI action.
   - `tools/list` re-serializes the manifest through `json::parse(...).to_json_string()` to guarantee strict single-line newline-delimited MCP framing.
 - **Test suite**: 28/28 passing (12 unit + 16 real-process integration tests), zero external crates, zero warnings.
+
+## 2026-12-01 — Session 1 (cont.): P2.4 Verified (Multi-Node Atomic Subgraph Transactions)
+
+- **What we built**: Generalized [`Supervisor`](src/supervisor.rs) transactions into `ActiveGroupTx` (`TX_BEGIN <n1> [n2...]`, `TX_BEGIN_SUBGRAPH <root>`, `TX_COMMIT <n|tx_id>`, `TX_ROLLBACK <n|tx_id>`) across CLI and `taut_mcp`.
+- **Key consistency invariant**: `tx_begin_group` and `tx_commit_group` freeze all running participating nodes *simultaneously* before snapshotting any `state_dir`, yielding a globally consistent cross-node point-in-time cut without locking external protocols; `tx_rollback_group` stops & reaps all participating nodes first before restoring every `state_dir`.
+- **Test suite**: 29/29 passing (12 unit + 17 real-process integration tests), zero external crates, zero warnings.

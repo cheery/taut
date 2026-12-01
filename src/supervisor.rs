@@ -76,9 +76,9 @@ pub struct AndonState {
 }
 
 #[derive(Debug, Clone)]
-struct ActiveTx {
+struct ActiveGroupTx {
     id: u64,
-    base_snap: String,
+    base_snaps: BTreeMap<String, String>,
 }
 
 struct Lease {
@@ -130,7 +130,7 @@ pub struct Supervisor<C: ProcessController> {
     control: Option<ControlServer>,
     journal: Option<Journal>,
     snapshots: Option<SnapshotStore>,
-    active_tx: BTreeMap<String, ActiveTx>,
+    active_txs: BTreeMap<u64, ActiveGroupTx>,
     andon: Option<AndonState>,
     wip_limit: Option<usize>,
 }
@@ -163,7 +163,7 @@ impl<C: ProcessController> Supervisor<C> {
             control: None,
             journal: None,
             snapshots: None,
-            active_tx: BTreeMap::new(),
+            active_txs: BTreeMap::new(),
             andon: None,
             wip_limit,
         }
@@ -400,83 +400,325 @@ impl<C: ProcessController> Supervisor<C> {
         Ok(())
     }
 
-    /// Begin a Poka-Yoke transaction on `node` (WIP=1 active tx per node) by snapshotting baseline state.
-    pub fn tx_begin(&mut self, node: &str) -> io::Result<(u64, String)> {
+    fn node_active_tx(&self, node: &str) -> Option<(u64, &str)> {
+        self.active_txs.values().find_map(|tx| {
+            tx.base_snaps
+                .get(node)
+                .map(|snap| (tx.id, snap.as_str()))
+        })
+    }
+
+    fn resolve_tx_id(&self, target: &str) -> io::Result<u64> {
+        if let Ok(id) = target.parse::<u64>()
+            && self.active_txs.contains_key(&id)
+        {
+            return Ok(id);
+        }
+        if let Some((id, _)) = self.node_active_tx(target) {
+            return Ok(id);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no active transaction for '{target}'"),
+        ))
+    }
+
+    /// Begin a coordinated freeze-consistent transaction across one or more Local-Stateful nodes.
+    ///
+    /// Freezes all currently running participating nodes simultaneously before snapshotting any
+    /// `state_dir`, guaranteeing a consistent cross-node point-in-time baseline cut.
+    pub fn tx_begin_group(&mut self, nodes: &[&str]) -> io::Result<(u64, BTreeMap<String, String>)> {
         self.require_no_andon()?;
-        let _ = self.lookup(node)?;
-        if let Some(existing) = self.active_tx.get(node) {
+        if nodes.is_empty() {
             return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "node '{node}' already has active tx {} (base={})",
-                    existing.id, existing.base_snap
-                ),
+                io::ErrorKind::InvalidInput,
+                "tx_begin requires at least one node",
             ));
         }
+        if self.snapshots.is_none() {
+            return Err(io::Error::other(
+                "snapshot store not configured (pass --snapshots <dir>)",
+            ));
+        }
+
+        // 1. Validate uniqueness, existence, state_dir, and WIP=1 disjointness before mutating anything.
+        let mut unique_indices: Vec<(usize, String, PathBuf)> = Vec::new();
+        for &name in nodes {
+            if unique_indices.iter().any(|(_, n, _)| n == name) {
+                continue;
+            }
+            let idx = self.lookup(name)?;
+            if let Some((existing_id, existing_base)) = self.node_active_tx(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "node '{name}' already has active tx {existing_id} (base={existing_base})"
+                    ),
+                ));
+            }
+            let state_dir = self.nodes[idx].spec.state_dir.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("node '{name}' has no declared state_dir"),
+                )
+            })?;
+            fs::create_dir_all(&state_dir)?;
+            unique_indices.push((idx, name.to_string(), state_dir));
+        }
+
         let tx_id = self.next_tx_id;
         self.next_tx_id += 1;
-        let meta = self.create_snapshot(node, &format!("tx{tx_id}-base"))?;
-        self.active_tx.insert(
-            node.to_string(),
-            ActiveTx {
-                id: tx_id,
-                base_snap: meta.id.clone(),
-            },
-        );
-        self.events.push(SupervisorEvent::TxStarted {
-            node: node.to_string(),
-            tx_id,
-            base_snap: meta.id.clone(),
-        });
-        self.broadcast_control_events();
-        Ok((tx_id, meta.id))
-    }
 
-    /// Commit the active transaction on `node`, recording a post-commit Kaizen snapshot.
-    pub fn tx_commit(&mut self, node: &str) -> io::Result<(u64, String)> {
-        let _ = self.lookup(node)?;
-        let tx = self.active_tx.remove(node).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("node '{node}' has no active transaction"),
-            )
-        })?;
-        let meta = match self.create_snapshot(node, &format!("tx{}-commit", tx.id)) {
-            Ok(m) => m,
-            Err(e) => {
-                self.active_tx.insert(node.to_string(), tx);
-                return Err(e);
+        // 2. Simultaneous freeze cut across all running participating nodes.
+        let mut paused: Vec<(String, u32)> = Vec::new();
+        for (idx, name, _) in &unique_indices {
+            if let NodeState::Running { pid } = self.nodes[*idx].state {
+                self.controller.freeze(name, pid)?;
+                paused.push((name.clone(), pid));
             }
-        };
-        self.events.push(SupervisorEvent::TxCommitted {
-            node: node.to_string(),
-            tx_id: tx.id,
-            commit_snap: meta.id.clone(),
-        });
-        self.broadcast_control_events();
-        Ok((tx.id, meta.id))
-    }
+        }
 
-    /// Roll back the active transaction on `node`, discarding mutations and restoring its baseline snapshot.
-    pub fn tx_rollback(&mut self, node: &str) -> io::Result<(u64, String)> {
-        let _ = self.lookup(node)?;
-        let tx = self.active_tx.remove(node).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("node '{node}' has no active transaction"),
-            )
-        })?;
-        if let Err(e) = self.restore_snapshot(node, &tx.base_snap) {
-            self.active_tx.insert(node.to_string(), tx);
+        // 3. Snapshot each participating node's state_dir while all are quiesced.
+        let label = format!("tx{tx_id}-base");
+        let mut base_snaps: BTreeMap<String, String> = BTreeMap::new();
+        let mut snap_err: Option<io::Error> = None;
+        for (_, name, state_dir) in &unique_indices {
+            match self.snapshots.as_mut().unwrap().create(name, state_dir, &label) {
+                Ok(meta) => {
+                    base_snaps.insert(name.clone(), meta.id);
+                }
+                Err(e) => {
+                    snap_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        // 4. Thaw every paused node regardless of snapshot result.
+        for (name, pid) in paused {
+            let _ = self.controller.thaw(&name, pid);
+        }
+        if let Some(e) = snap_err {
             return Err(e);
         }
-        self.events.push(SupervisorEvent::TxRolledBack {
-            node: node.to_string(),
-            tx_id: tx.id,
-            restored_snap: tx.base_snap.clone(),
-        });
+
+        for (name, snap_id) in &base_snaps {
+            self.events.push(SupervisorEvent::SnapshotCreated {
+                node: name.clone(),
+                snap_id: snap_id.clone(),
+                label: label.clone(),
+            });
+            self.events.push(SupervisorEvent::TxStarted {
+                node: name.clone(),
+                tx_id,
+                base_snap: snap_id.clone(),
+            });
+        }
+
+        self.active_txs.insert(
+            tx_id,
+            ActiveGroupTx {
+                id: tx_id,
+                base_snaps: base_snaps.clone(),
+            },
+        );
         self.broadcast_control_events();
-        Ok((tx.id, tx.base_snap))
+        Ok((tx_id, base_snaps))
+    }
+
+    /// Walk the declared `pulls:` DAG from `root_node` and begin a single atomic transaction
+    /// covering every reachable Local-Stateful node (nodes with `state_dir`).
+    pub fn tx_begin_subgraph(
+        &mut self,
+        root_node: &str,
+    ) -> io::Result<(u64, BTreeMap<String, String>)> {
+        let root_idx = self.lookup(root_node)?;
+        let mut visited = vec![false; self.nodes.len()];
+        let mut stack = vec![root_idx];
+        let mut stateful_names: Vec<String> = Vec::new();
+
+        while let Some(cur) = stack.pop() {
+            if visited[cur] {
+                continue;
+            }
+            visited[cur] = true;
+            if self.nodes[cur].spec.state_dir.is_some() {
+                stateful_names.push(self.nodes[cur].spec.name.clone());
+            }
+            if let Some(ref pulls) = self.nodes[cur].spec.pulls {
+                for dep in pulls {
+                    if let Some(&dep_idx) = self.index.get(dep) {
+                        stack.push(dep_idx);
+                    }
+                }
+            }
+        }
+        stateful_names.sort();
+        if stateful_names.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("subgraph rooted at '{root_node}' contains no Local-Stateful nodes"),
+            ));
+        }
+        let refs: Vec<&str> = stateful_names.iter().map(String::as_str).collect();
+        self.tx_begin_group(&refs)
+    }
+
+    /// Begin a Poka-Yoke transaction on a single `node` (WIP=1 active tx per node).
+    pub fn tx_begin(&mut self, node: &str) -> io::Result<(u64, String)> {
+        let (tx_id, snaps) = self.tx_begin_group(&[node])?;
+        let base = snaps.get(node).cloned().unwrap_or_default();
+        Ok((tx_id, base))
+    }
+
+    /// Commit an active single-node or multi-node transaction (by numeric `tx_id` or any member node).
+    pub fn tx_commit_group(
+        &mut self,
+        target: &str,
+    ) -> io::Result<(u64, BTreeMap<String, String>)> {
+        let tx_id = self.resolve_tx_id(target)?;
+        let tx = self.active_txs.remove(&tx_id).unwrap();
+
+        let mut targets: Vec<(usize, String, PathBuf)> = Vec::new();
+        for name in tx.base_snaps.keys() {
+            let idx = self.lookup(name)?;
+            let state_dir = self.nodes[idx].spec.state_dir.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("node '{name}' has no declared state_dir"),
+                )
+            })?;
+            targets.push((idx, name.clone(), state_dir));
+        }
+
+        // Simultaneous freeze cut for consistent commit snapshot.
+        let mut paused: Vec<(String, u32)> = Vec::new();
+        for (idx, name, _) in &targets {
+            if let NodeState::Running { pid } = self.nodes[*idx].state {
+                self.controller.freeze(name, pid)?;
+                paused.push((name.clone(), pid));
+            }
+        }
+
+        let label = format!("tx{tx_id}-commit");
+        let mut commit_snaps: BTreeMap<String, String> = BTreeMap::new();
+        let mut snap_err: Option<io::Error> = None;
+        for (_, name, state_dir) in &targets {
+            match self.snapshots.as_mut().unwrap().create(name, state_dir, &label) {
+                Ok(meta) => {
+                    commit_snaps.insert(name.clone(), meta.id);
+                }
+                Err(e) => {
+                    snap_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        for (name, pid) in paused {
+            let _ = self.controller.thaw(&name, pid);
+        }
+        if let Some(e) = snap_err {
+            self.active_txs.insert(tx_id, tx);
+            return Err(e);
+        }
+
+        for (name, snap_id) in &commit_snaps {
+            self.events.push(SupervisorEvent::SnapshotCreated {
+                node: name.clone(),
+                snap_id: snap_id.clone(),
+                label: label.clone(),
+            });
+            self.events.push(SupervisorEvent::TxCommitted {
+                node: name.clone(),
+                tx_id,
+                commit_snap: snap_id.clone(),
+            });
+        }
+        self.broadcast_control_events();
+        Ok((tx_id, commit_snaps))
+    }
+
+    /// Commit the active transaction on `node`.
+    pub fn tx_commit(&mut self, node: &str) -> io::Result<(u64, String)> {
+        let (tx_id, snaps) = self.tx_commit_group(node)?;
+        let snap = snaps
+            .get(node)
+            .or_else(|| snaps.values().next())
+            .cloned()
+            .unwrap_or_default();
+        Ok((tx_id, snap))
+    }
+
+    /// Roll back an active single-node or multi-node transaction atomically (by `tx_id` or any member node).
+    pub fn tx_rollback_group(
+        &mut self,
+        target: &str,
+    ) -> io::Result<(u64, BTreeMap<String, String>)> {
+        let tx_id = self.resolve_tx_id(target)?;
+        let tx = self.active_txs.remove(&tx_id).unwrap();
+
+        let mut pinned_flags: Vec<(usize, bool)> = Vec::new();
+        let mut to_restore: Vec<(usize, String, PathBuf, String)> = Vec::new();
+
+        for (name, base_snap) in &tx.base_snaps {
+            let idx = self.lookup(name)?;
+            let state_dir = self.nodes[idx].spec.state_dir.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("node '{name}' has no declared state_dir"),
+                )
+            })?;
+            pinned_flags.push((idx, self.nodes[idx].pinned));
+            to_restore.push((idx, name.clone(), state_dir, base_snap.clone()));
+        }
+
+        // 1. Stop & reap every participating node first so no stale RAM remains anywhere in the group.
+        for (idx, _, _, _) in &to_restore {
+            self.stop_and_reap_single(*idx)?;
+        }
+
+        // 2. Restore every participating node's state_dir from its baseline snapshot.
+        for (_, name, state_dir, base_snap) in &to_restore {
+            if let Err(e) = self
+                .snapshots
+                .as_ref()
+                .unwrap()
+                .restore(name, state_dir, base_snap)
+            {
+                self.active_txs.insert(tx_id, tx);
+                return Err(e);
+            }
+            self.events.push(SupervisorEvent::StateRestored {
+                node: name.clone(),
+                snap_id: base_snap.clone(),
+            });
+            self.events.push(SupervisorEvent::TxRolledBack {
+                node: name.clone(),
+                tx_id,
+                restored_snap: base_snap.clone(),
+            });
+        }
+
+        // 3. Reconcile pinned participating nodes cleanly on the restored states.
+        for (idx, was_pinned) in pinned_flags {
+            self.nodes[idx].pinned = was_pinned;
+            let _ = self.reconcile_node(idx);
+        }
+
+        self.broadcast_control_events();
+        Ok((tx_id, tx.base_snaps))
+    }
+
+    /// Roll back the active transaction on `node`.
+    pub fn tx_rollback(&mut self, node: &str) -> io::Result<(u64, String)> {
+        let (tx_id, snaps) = self.tx_rollback_group(node)?;
+        let snap = snaps
+            .get(node)
+            .or_else(|| snaps.values().next())
+            .cloned()
+            .unwrap_or_default();
+        Ok((tx_id, snap))
     }
 
     fn stop_and_reap_single(&mut self, idx: usize) -> io::Result<()> {
@@ -691,8 +933,8 @@ impl<C: ProcessController> Supervisor<C> {
             if let Some((q, p)) = node.spec.limits.cpu_max {
                 lines.push(format!("cpu_max: {q} {p}"));
             }
-            if let Some(tx) = self.active_tx.get(&node.spec.name) {
-                lines.push(format!("tx: {} (base={})", tx.id, tx.base_snap));
+            if let Some((tx_id, base_snap)) = self.node_active_tx(&node.spec.name) {
+                lines.push(format!("tx: {tx_id} (base={base_snap})"));
             }
             cards.push(lines.join("\n"));
         }
@@ -1108,25 +1350,31 @@ impl<C: ProcessController> Supervisor<C> {
                 },
                 _ => "ERR usage: RESTORE <node> <snap_id>".to_string(),
             }
-        } else if let Some(node) = cmd.strip_prefix("TX_BEGIN ") {
-            let node = node.trim();
-            match self.tx_begin(node) {
-                Ok((tx_id, base)) => format!("OK tx_begin\nnode: {node}\ntx_id: {tx_id}\nbase_snap: {base}"),
+        } else if let Some(rest) = cmd.strip_prefix("TX_BEGIN_SUBGRAPH ") {
+            let root = rest.trim();
+            match self.tx_begin_subgraph(root) {
+                Ok((tx_id, snaps)) => format_tx_group_reply("OK tx_begin", tx_id, "base_snap", &snaps),
                 Err(e) => format!("ERR {e}"),
             }
-        } else if let Some(node) = cmd.strip_prefix("TX_COMMIT ") {
-            let node = node.trim();
-            match self.tx_commit(node) {
-                Ok((tx_id, snap)) => {
-                    format!("OK tx_commit\nnode: {node}\ntx_id: {tx_id}\ncommit_snap: {snap}")
+        } else if let Some(rest) = cmd.strip_prefix("TX_BEGIN ") {
+            let nodes: Vec<&str> = rest.split_whitespace().collect();
+            match self.tx_begin_group(&nodes) {
+                Ok((tx_id, snaps)) => format_tx_group_reply("OK tx_begin", tx_id, "base_snap", &snaps),
+                Err(e) => format!("ERR {e}"),
+            }
+        } else if let Some(target) = cmd.strip_prefix("TX_COMMIT ") {
+            let target = target.trim();
+            match self.tx_commit_group(target) {
+                Ok((tx_id, snaps)) => {
+                    format_tx_group_reply("OK tx_commit", tx_id, "commit_snap", &snaps)
                 }
                 Err(e) => format!("ERR {e}"),
             }
-        } else if let Some(node) = cmd.strip_prefix("TX_ROLLBACK ") {
-            let node = node.trim();
-            match self.tx_rollback(node) {
-                Ok((tx_id, snap)) => {
-                    format!("OK tx_rollback\nnode: {node}\ntx_id: {tx_id}\nrestored_snap: {snap}")
+        } else if let Some(target) = cmd.strip_prefix("TX_ROLLBACK ") {
+            let target = target.trim();
+            match self.tx_rollback_group(target) {
+                Ok((tx_id, snaps)) => {
+                    format_tx_group_reply("OK tx_rollback", tx_id, "restored_snap", &snaps)
                 }
                 Err(e) => format!("ERR {e}"),
             }
@@ -1760,6 +2008,25 @@ impl<C: ProcessController> Supervisor<C> {
 impl<C: ProcessController> Drop for Supervisor<C> {
     fn drop(&mut self) {
         let _ = self.shutdown_all();
+    }
+}
+
+fn format_tx_group_reply(
+    header: &str,
+    tx_id: u64,
+    snap_key: &str,
+    snaps: &BTreeMap<String, String>,
+) -> String {
+    if snaps.len() == 1 {
+        let (node, snap) = snaps.iter().next().unwrap();
+        format!("{header}\nnode: {node}\ntx_id: {tx_id}\n{snap_key}: {snap}")
+    } else {
+        let members: Vec<String> = snaps.iter().map(|(n, s)| format!("{n}={s}")).collect();
+        format!(
+            "{header}\ntx_id: {tx_id}\nnodes: {}\n{snap_key}s: {}",
+            snaps.keys().cloned().collect::<Vec<_>>().join(", "),
+            members.join(", ")
+        )
     }
 }
 
