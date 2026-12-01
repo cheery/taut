@@ -1,0 +1,18 @@
+# Taut Spike 2 Demo Canvas — Landlock-Confined Local-Stateful Service
+#
+# Run on Ubuntu with real rootless cgroup.freeze + Landlock ABI 8:
+#   cargo build
+#   systemd-run --user --scope -p Delegate=yes -- ./target/debug/taut run examples/stateful.canvas
+# Run it a second time to observe `count=2` persisted in /tmp/taut-demo-state/counter.txt!
+
+node: store
+cmd: ./target/debug/demo_node stateful-service
+state_dir: /tmp/taut-demo-state
+sandbox: landlock
+cooldown_ms: 1000
+
+node: probe
+cmd: ./target/debug/demo_node probe-client store - inc
+pinned: true
+sandbox: landlock
+cooldown_ms: 0

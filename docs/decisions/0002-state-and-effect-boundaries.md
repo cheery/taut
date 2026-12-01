@@ -1,6 +1,6 @@
 # 0002: Explicit State and Effect Boundaries
 
-- **Status**: Proposed (Accepted as working design; to be validated in Spike 1+)
+- **Status**: Accepted (Validated by Spike 2)
 - **Date**: 2026-12-01
 
 ## Context

@@ -7,15 +7,18 @@
 //! - Graceful teardown + `pidfd_open` reaping (zero zombies)
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::canvas::{Canvas, NodeSpec};
-use crate::client::TAUT_CTRL_FD_ENV;
+use crate::canvas::{Canvas, NodeSpec, SandboxMode};
+use crate::client::{TAUT_CTRL_FD_ENV, TAUT_STATE_DIR_ENV};
 use crate::freezer::ProcessController;
+use crate::landlock::{self, LandlockPolicy};
 use crate::linux::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd};
 
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(300);
@@ -42,6 +45,7 @@ impl NodeState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorEvent {
     Spawned { node: String, pid: u32 },
+    Confined { node: String, pid: u32, state_dir: Option<PathBuf> },
     PullGranted { from: String, to: String, lease_id: u64 },
     LeaseReleased { from: String, to: String, lease_id: u64 },
     Frozen { node: String, pid: u32 },
@@ -387,19 +391,51 @@ impl<C: ProcessController> Supervisor<C> {
         let child_ctrl_raw = child_ctrl.as_raw_fd();
 
         let spec = &self.nodes[idx].spec;
+
+        // Materialize explicit state capability directory before preparing Landlock rules.
+        let resolved_state_dir = if let Some(ref dir) = spec.state_dir {
+            fs::create_dir_all(dir)?;
+            Some(fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()))
+        } else {
+            None
+        };
+
+        // Prepare kernel Landlock ruleset in parent BEFORE fork() (zero allocations in pre_exec).
+        let landlock_ruleset = match spec.sandbox {
+            SandboxMode::Landlock => {
+                let mut policy = LandlockPolicy::for_component(&spec.program);
+                policy.ro_paths.extend(spec.ro_paths.iter().cloned());
+                policy.rw_paths.extend(spec.rw_paths.iter().cloned());
+                if let Some(ref sd) = resolved_state_dir {
+                    policy.rw_paths.push(sd.clone());
+                }
+                policy.deny_tcp = !spec.allow_tcp;
+                policy.scope_ipc = true;
+                Some(policy.build_ruleset()?)
+            }
+            SandboxMode::Off => None,
+        };
+        let landlock_raw = landlock_ruleset.as_ref().map(|f| f.as_raw_fd());
+
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .env(TAUT_CTRL_FD_ENV, child_ctrl_raw.to_string())
             .stdin(Stdio::null());
+        if let Some(ref sd) = resolved_state_dir {
+            cmd.env(TAUT_STATE_DIR_ENV, sd);
+        }
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
 
-        // Put child into its own session/process group and allow it to inherit child_ctrl_raw.
+        // Put child into its own session/process group, expose child_ctrl_raw, and enact Landlock.
         unsafe {
             cmd.pre_exec(move || {
                 linux::start_new_session()?;
                 linux::clear_cloexec(child_ctrl_raw)?;
+                if let Some(ll_fd) = landlock_raw {
+                    landlock::enforce_in_pre_exec(ll_fd)?;
+                }
                 Ok(())
             });
         }
@@ -408,8 +444,9 @@ impl<C: ProcessController> Supervisor<C> {
         let pid = child.id();
         // Forget Rust's Child wrapper without closing anything; we own reaping via pidfd + waitpid.
         std::mem::forget(child);
-        // Close child's end of the control socket in the supervisor.
+        // Close child's end of control socket and Landlock ruleset fd in supervisor.
         drop(child_ctrl);
+        drop(landlock_ruleset);
 
         let pidfd = linux::pidfd_open(pid)?;
         let name = self.nodes[idx].spec.name.clone();
@@ -418,7 +455,17 @@ impl<C: ProcessController> Supervisor<C> {
         self.nodes[idx].ctrl_fd = Some(sup_ctrl);
         self.nodes[idx].pidfd = Some(pidfd);
         self.nodes[idx].state = NodeState::Running { pid };
-        self.events.push(SupervisorEvent::Spawned { node: name, pid });
+        self.events.push(SupervisorEvent::Spawned {
+            node: name.clone(),
+            pid,
+        });
+        if landlock_raw.is_some() {
+            self.events.push(SupervisorEvent::Confined {
+                node: name,
+                pid,
+                state_dir: resolved_state_dir,
+            });
+        }
         Ok(())
     }
 

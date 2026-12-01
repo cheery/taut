@@ -11,10 +11,12 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 
 use crate::linux;
 
 pub const TAUT_CTRL_FD_ENV: &str = "TAUT_CTRL_FD";
+pub const TAUT_STATE_DIR_ENV: &str = "TAUT_STATE_DIR";
 
 /// A capability handle to another Canvas node.
 ///
@@ -64,6 +66,17 @@ impl TautClient {
 
     pub fn ctrl_raw_fd(&self) -> RawFd {
         self.ctrl_fd.as_raw_fd()
+    }
+
+    /// Return the explicit supervisor-granted state directory (`TAUT_STATE_DIR`), if declared.
+    pub fn state_dir() -> io::Result<PathBuf> {
+        let val = std::env::var(TAUT_STATE_DIR_ENV).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing {TAUT_STATE_DIR_ENV} environment variable"),
+            )
+        })?;
+        Ok(PathBuf::from(val))
     }
 
     /// Pull a capability handle to `target` from the supervisor.

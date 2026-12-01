@@ -37,3 +37,12 @@ Append-only record of verified learnings, invalidated assumptions, environment f
 - **Future cgroup v2 reminder**: Core cgroup v2 controls (`cgroup.freeze`, `cgroup.kill`) work in child cgroups even when the supervisor PID stays in the parent cgroup. When we later enable `cpu`/`memory`/`pids` resource limits in `cgroup.subtree_control`, the supervisor must first move itself into a sibling `taut-supervisor/` leaf cgroup to satisfy Linux's "no internal processes" rule.
 - **Git sandbox note**: `.git/` is mounted read-only in the standard AI sandbox; `git commit` requires explicit host permission (`BypassSandbox: true`).
 - **Live Ubuntu host verification**: User ran `systemd-run --user --scope -p Delegate=yes -- ./target/debug/taut run examples/demo.canvas` on `carbon`; `CgroupV2Controller` auto-detected `/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-*.scope` and executed real rootless `cgroup.freeze`, pull lifecycle, and clean teardown with zero errors.
+
+## 2026-12-01 — Session 1 (cont.): Spike 2 Verified (Landlock ABI 8 + Explicit State Handle)
+
+- **What we built**: Zero-dep [`src/landlock.rs`](src/landlock.rs) (ABI 1..8) integrated directly into `Supervisor::spawn_node`, plus explicit `state_dir` (`TAUT_STATE_DIR`), `ro_path`, `rw_path`, `allow_tcp`, and `sandbox` fields in [`src/canvas.rs`](src/canvas.rs).
+- **Verified Linux kernel facts**:
+  - Checking `/usr/include/linux/landlock.h` directly prevented subtle ABI pitfalls: `landlock_path_beneath_attr` must be `#[repr(C, packed)]`, `LANDLOCK_ACCESS_FS_TRUNCATE` (ABI >= 3) is required for file overwrites (`fs::write`), and directory-only bits must be stripped when adding rules on regular files (like the binary itself or `/etc/ld.so.cache`).
+  - Building the Landlock ruleset fd in the **parent** before `fork()` and running only `prctl(PR_SET_NO_NEW_PRIVS)` + `landlock_restrict_self` + `close` inside `pre_exec` keeps `pre_exec` 100% async-signal-safe and prevents children from bypassing confinement before `main()`.
+  - Landlock ABI >= 6 `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL` and ABI >= 4 `LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP` work seamlessly alongside inherited/passed `SOCK_SEQPACKET` + `SCM_RIGHTS` capability fds, enforcing ADR 0002 (Pure / Local-Stateful / External-Effect) directly in the kernel (`EACCES`).
+- **ADR promoted**: Marked [`0002-state-and-effect-boundaries.md`](docs/decisions/0002-state-and-effect-boundaries.md) as Accepted & Validated.
