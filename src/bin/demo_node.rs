@@ -64,6 +64,15 @@ fn main() -> io::Result<()> {
             let cmds = &args[4..];
             run_probe_client(client, target, out_file, cmds)
         }
+        "andon-trigger" => {
+            let reason = args.get(2).map(String::as_str).unwrap_or("anomaly");
+            client.pull_andon(reason)?;
+            Ok(())
+        }
+        "crash" => {
+            let code: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(42);
+            std::process::exit(code);
+        }
         other => {
             eprintln!("unknown mode '{other}'");
             std::process::exit(2);

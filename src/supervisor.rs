@@ -62,6 +62,16 @@ pub enum SupervisorEvent {
     TxStarted { node: String, tx_id: u64, base_snap: String },
     TxCommitted { node: String, tx_id: u64, commit_snap: String },
     TxRolledBack { node: String, tx_id: u64, restored_snap: String },
+    AndonPulled { source: String, reason: String, frozen_nodes: Vec<String> },
+    AndonCleared { resumed_nodes: Vec<String> },
+    WipLimitHit { node: String, current: usize, limit: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndonState {
+    pub source: String,
+    pub reason: String,
+    pub frozen_nodes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +93,7 @@ struct NodeRuntime {
     ctrl_fd: Option<OwnedFd>,
     pidfd: Option<OwnedFd>,
     inbound_leases: Vec<Lease>,
+    andon_frozen: bool,
 }
 
 impl NodeRuntime {
@@ -119,10 +130,13 @@ pub struct Supervisor<C: ProcessController> {
     journal: Option<Journal>,
     snapshots: Option<SnapshotStore>,
     active_tx: BTreeMap<String, ActiveTx>,
+    andon: Option<AndonState>,
+    wip_limit: Option<usize>,
 }
 
 impl<C: ProcessController> Supervisor<C> {
     pub fn new(canvas: Canvas, controller: C) -> Self {
+        let wip_limit = canvas.max_pinned;
         let mut nodes = Vec::with_capacity(canvas.nodes.len());
         let mut index = BTreeMap::new();
         for (i, (name, spec)) in canvas.nodes.into_iter().enumerate() {
@@ -135,6 +149,7 @@ impl<C: ProcessController> Supervisor<C> {
                 ctrl_fd: None,
                 pidfd: None,
                 inbound_leases: Vec::new(),
+                andon_frozen: false,
             });
         }
         Self {
@@ -148,7 +163,129 @@ impl<C: ProcessController> Supervisor<C> {
             journal: None,
             snapshots: None,
             active_tx: BTreeMap::new(),
+            andon: None,
+            wip_limit,
         }
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.nodes.iter().filter(|n| n.pinned).count()
+    }
+
+    pub fn wip_limit(&self) -> Option<usize> {
+        self.wip_limit
+    }
+
+    pub fn set_wip_limit(&mut self, limit: Option<usize>) {
+        self.wip_limit = limit;
+    }
+
+    pub fn andon_state(&self) -> Option<&AndonState> {
+        self.andon.as_ref()
+    }
+
+    /// Pull the Andon cord: immediately freeze every running node in place and gate new work
+    /// until a human/operator inspects and runs `clear_andon()`.
+    pub fn pull_andon(&mut self, source: &str, reason: &str) -> io::Result<()> {
+        if self.andon.is_some() {
+            return Ok(());
+        }
+        let mut frozen_nodes = Vec::new();
+        let hold_until = Instant::now() + Duration::from_secs(86_400);
+        for node in &mut self.nodes {
+            if let NodeState::Running { pid } = node.state {
+                let name = node.spec.name.clone();
+                self.controller.freeze(&name, pid)?;
+                node.state = NodeState::Frozen {
+                    pid,
+                    freeze_until: hold_until,
+                };
+                node.andon_frozen = true;
+                frozen_nodes.push(name.clone());
+                self.events.push(SupervisorEvent::Frozen { node: name, pid });
+            }
+        }
+        self.andon = Some(AndonState {
+            source: source.to_string(),
+            reason: reason.to_string(),
+            frozen_nodes: frozen_nodes.clone(),
+        });
+        self.events.push(SupervisorEvent::AndonPulled {
+            source: source.to_string(),
+            reason: reason.to_string(),
+            frozen_nodes,
+        });
+        self.broadcast_control_events();
+        Ok(())
+    }
+
+    /// Clear an active Andon halt and thaw nodes that were frozen by Andon and still have demand.
+    pub fn clear_andon(&mut self) -> io::Result<Vec<String>> {
+        if self.andon.take().is_none() {
+            return Ok(Vec::new());
+        }
+        let mut resumed_nodes = Vec::new();
+        for idx in 0..self.nodes.len() {
+            if !self.nodes[idx].andon_frozen {
+                continue;
+            }
+            self.nodes[idx].andon_frozen = false;
+            if let NodeState::Frozen { pid, .. } = self.nodes[idx].state {
+                let name = self.nodes[idx].spec.name.clone();
+                if self.nodes[idx].has_demand() {
+                    self.controller.thaw(&name, pid)?;
+                    self.nodes[idx].state = NodeState::Running { pid };
+                    self.events.push(SupervisorEvent::Thawed {
+                        node: name.clone(),
+                        pid,
+                    });
+                    resumed_nodes.push(name);
+                } else {
+                    let cd = self.nodes[idx].spec.cooldown;
+                    if cd.is_zero() {
+                        self.controller.thaw(&name, pid)?;
+                        self.start_stopping(idx, pid)?;
+                    } else {
+                        self.nodes[idx].state = NodeState::Frozen {
+                            pid,
+                            freeze_until: Instant::now() + cd,
+                        };
+                    }
+                }
+            }
+        }
+        self.events.push(SupervisorEvent::AndonCleared {
+            resumed_nodes: resumed_nodes.clone(),
+        });
+        self.broadcast_control_events();
+        Ok(resumed_nodes)
+    }
+
+    pub fn format_andon_card(&self) -> String {
+        match &self.andon {
+            None => "andon: clear".to_string(),
+            Some(a) => {
+                let frozen = if a.frozen_nodes.is_empty() {
+                    "none".to_string()
+                } else {
+                    a.frozen_nodes.join(", ")
+                };
+                format!(
+                    "andon: halted\nsource: {}\nreason: {}\nfrozen_nodes: {}",
+                    a.source, a.reason, frozen
+                )
+            }
+        }
+    }
+
+    fn require_no_andon(&self) -> io::Result<()> {
+        if let Some(ref a) = self.andon {
+            return Err(io::Error::other(format!(
+                "andon active ({}: {}); inspect and run ANDON_CLEAR first",
+                a.source, a.reason
+            )));
+        }
+        Ok(())
     }
 
     /// Bind an owner-only `AF_UNIX` `SOCK_SEQPACKET` control plane socket to this supervisor.
@@ -264,6 +401,7 @@ impl<C: ProcessController> Supervisor<C> {
 
     /// Begin a Poka-Yoke transaction on `node` (WIP=1 active tx per node) by snapshotting baseline state.
     pub fn tx_begin(&mut self, node: &str) -> io::Result<(u64, String)> {
+        self.require_no_andon()?;
         let _ = self.lookup(node)?;
         if let Some(existing) = self.active_tx.get(node) {
             return Err(io::Error::new(
@@ -406,8 +544,27 @@ impl<C: ProcessController> Supervisor<C> {
     }
 
     /// Pin a node as a Canvas GC root and reconcile immediately.
+    /// Enforces Canvas Kanban WIP limit (`max_pinned`) on root nodes.
     pub fn pin(&mut self, name: &str) -> io::Result<()> {
+        self.require_no_andon()?;
         let idx = self.lookup(name)?;
+        if self.nodes[idx].pinned {
+            return self.reconcile_node(idx);
+        }
+        if let Some(limit) = self.wip_limit {
+            let current = self.pinned_count();
+            if current >= limit {
+                self.events.push(SupervisorEvent::WipLimitHit {
+                    node: name.to_string(),
+                    current,
+                    limit,
+                });
+                self.broadcast_control_events();
+                return Err(io::Error::other(format!(
+                    "kanban wip limit reached ({current}/{limit}); unpin an existing root first"
+                )));
+            }
+        }
         self.nodes[idx].pinned = true;
         self.reconcile_node(idx)
     }
@@ -421,6 +578,19 @@ impl<C: ProcessController> Supervisor<C> {
 
     /// Diff-reconcile a newly parsed Canvas against the live supervisor without disturbing unchanged running nodes.
     pub fn reload_canvas(&mut self, next: Canvas) -> io::Result<ReloadSummary> {
+        self.require_no_andon()?;
+        let effective_limit = next.max_pinned.or(self.wip_limit);
+        if let Some(limit) = effective_limit {
+            let next_pinned = next.nodes.values().filter(|n| n.pinned).count();
+            if next_pinned > limit {
+                return Err(io::Error::other(format!(
+                    "reload exceeds kanban wip limit ({next_pinned}/{limit})"
+                )));
+            }
+        }
+        if next.max_pinned.is_some() {
+            self.wip_limit = next.max_pinned;
+        }
         let mut added = 0usize;
         let mut updated = 0usize;
         let mut removed = 0usize;
@@ -448,6 +618,7 @@ impl<C: ProcessController> Supervisor<C> {
                     ctrl_fd: None,
                     pidfd: None,
                     inbound_leases: Vec::new(),
+                    andon_frozen: false,
                 });
                 added += 1;
                 self.reconcile_node(idx)?;
@@ -475,7 +646,18 @@ impl<C: ProcessController> Supervisor<C> {
     /// Render the full live Canvas state as blank-line-separated plain-text cards.
     pub fn format_status_cards(&self) -> String {
         let mut cards = Vec::with_capacity(self.nodes.len() + 1);
-        cards.push(format!("backend: {}", self.controller.backend_name()));
+        let andon_line = match &self.andon {
+            None => "andon: clear".to_string(),
+            Some(a) => format!("andon: halted ({}: {})", a.source, a.reason),
+        };
+        let wip_line = match self.wip_limit {
+            Some(limit) => format!("wip: {}/{limit}", self.pinned_count()),
+            None => format!("wip: {}/unlimited", self.pinned_count()),
+        };
+        cards.push(format!(
+            "backend: {}\n{andon_line}\n{wip_line}",
+            self.controller.backend_name()
+        ));
 
         for node in &self.nodes {
             let (state_str, pid_line) = match node.state {
@@ -800,6 +982,40 @@ impl<C: ProcessController> Supervisor<C> {
             self.format_status_cards()
         } else if cmd == "GRAPH" {
             self.format_graph_cards()
+        } else if cmd == "ANDON" {
+            self.format_andon_card()
+        } else if let Some(reason) = cmd.strip_prefix("ANDON_PULL ") {
+            let reason = reason.trim();
+            match self.pull_andon("operator", reason) {
+                Ok(()) => format!("OK andon pulled\n{}", self.format_andon_card()),
+                Err(e) => format!("ERR {e}"),
+            }
+        } else if cmd == "ANDON_CLEAR" {
+            match self.clear_andon() {
+                Ok(resumed) => {
+                    let list = if resumed.is_empty() {
+                        "none".to_string()
+                    } else {
+                        resumed.join(", ")
+                    };
+                    format!("OK andon cleared\nresumed_nodes: {list}")
+                }
+                Err(e) => format!("ERR {e}"),
+            }
+        } else if let Some(val) = cmd.strip_prefix("WIP ") {
+            let v = val.trim();
+            if v == "unlimited" {
+                self.set_wip_limit(None);
+                format!("OK wip: {}/unlimited", self.pinned_count())
+            } else {
+                match v.parse::<usize>() {
+                    Ok(n) => {
+                        self.set_wip_limit(Some(n));
+                        format!("OK wip: {}/{n}", self.pinned_count())
+                    }
+                    Err(_) => format!("ERR invalid wip limit '{v}' (expected integer or 'unlimited')"),
+                }
+            }
         } else if cmd == "EVENTS" {
             self.format_events_cards()
         } else if cmd == "SHUTDOWN" {
@@ -965,7 +1181,8 @@ impl<C: ProcessController> Supervisor<C> {
         for idx in 0..self.nodes.len() {
             match self.nodes[idx].state {
                 NodeState::Frozen { pid, freeze_until } if now >= freeze_until => {
-                    if !self.nodes[idx].has_demand() {
+                    // While Andon is active, keep frozen nodes preserved for human inspection.
+                    if self.andon.is_none() && !self.nodes[idx].has_demand() {
                         // Thaw before SIGTERM so the process can actually handle graceful shutdown.
                         let name = self.nodes[idx].spec.name.clone();
                         self.controller.thaw(&name, pid)?;
@@ -989,6 +1206,9 @@ impl<C: ProcessController> Supervisor<C> {
     }
 
     fn reconcile_node(&mut self, idx: usize) -> io::Result<()> {
+        if self.andon.is_some() {
+            return Ok(());
+        }
         let demand = self.nodes[idx].has_demand();
         match (demand, self.nodes[idx].state) {
             (true, NodeState::Stopped) => {
@@ -1141,9 +1361,15 @@ impl<C: ProcessController> Supervisor<C> {
             }
             Ok(Some((bytes, _fds))) => {
                 let text = String::from_utf8_lossy(&bytes);
-                if let Some(target_name) = text.trim().strip_prefix("PULL ") {
+                let trimmed = text.trim();
+                if let Some(target_name) = trimmed.strip_prefix("PULL ") {
                     let target_name = target_name.trim();
                     self.handle_pull_request(from_idx, target_name)
+                } else if let Some(reason) = trimmed.strip_prefix("ANDON ") {
+                    let from_name = self.nodes[from_idx].spec.name.clone();
+                    // Reply before freezing the caller so its control call returns cleanly.
+                    let _ = linux::send_text(ctrl_raw, "OK andon pulled");
+                    self.pull_andon(&from_name, reason.trim())
                 } else {
                     let _ = linux::send_text(ctrl_raw, "ERR unknown command");
                     Ok(())
@@ -1163,12 +1389,8 @@ impl<C: ProcessController> Supervisor<C> {
         };
         let from_name = self.nodes[from_idx].spec.name.clone();
 
-        // 1. Enforce declared capability pull whitelist (if specified in Canvas manifest).
-        if let Some(ref allowed) = self.nodes[from_idx].spec.pulls
-            && !allowed.iter().any(|t| t == target_name)
-        {
-            let reason =
-                format!("pull denied by manifest: {from_name} may not pull {target_name}");
+        if let Err(e) = self.require_no_andon() {
+            let reason = e.to_string();
             let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
             self.events.push(SupervisorEvent::PullRejected {
                 from: from_name,
@@ -1178,14 +1400,35 @@ impl<C: ProcessController> Supervisor<C> {
             return Ok(());
         }
 
+        // 1. Enforce declared capability pull whitelist (if specified in Canvas manifest).
+        if let Some(ref allowed) = self.nodes[from_idx].spec.pulls
+            && !allowed.iter().any(|t| t == target_name)
+        {
+            let reason =
+                format!("pull denied by manifest: {from_name} may not pull {target_name}");
+            let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
+            self.events.push(SupervisorEvent::PullRejected {
+                from: from_name.clone(),
+                to: target_name.to_string(),
+                reason: reason.clone(),
+            });
+            if self.nodes[from_idx].spec.andon_on_reject {
+                self.pull_andon(&from_name, &reason)?;
+            }
+            return Ok(());
+        }
+
         let Some(&target_idx) = self.index.get(target_name) else {
             let reason = format!("unknown node {target_name}");
             let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
             self.events.push(SupervisorEvent::PullRejected {
-                from: from_name,
+                from: from_name.clone(),
                 to: target_name.to_string(),
-                reason,
+                reason: reason.clone(),
             });
+            if self.nodes[from_idx].spec.andon_on_reject {
+                self.pull_andon(&from_name, &reason)?;
+            }
             return Ok(());
         };
 
@@ -1194,10 +1437,13 @@ impl<C: ProcessController> Supervisor<C> {
             let reason = format!("cycle detected: {}", cycle_path.join(" -> "));
             let _ = linux::send_text(from_ctrl, &format!("ERR {reason}"));
             self.events.push(SupervisorEvent::PullRejected {
-                from: from_name,
+                from: from_name.clone(),
                 to: target_name.to_string(),
-                reason,
+                reason: reason.clone(),
             });
+            if self.nodes[from_idx].spec.andon_on_reject {
+                self.pull_andon(&from_name, &reason)?;
+            }
             return Ok(());
         }
 
@@ -1330,20 +1576,30 @@ impl<C: ProcessController> Supervisor<C> {
         let Some(pid) = self.nodes[idx].state.pid() else {
             return Ok(true);
         };
+        let was_stopping = matches!(self.nodes[idx].state, NodeState::Stopping { .. });
         match linux::try_reap(pid) {
             Ok(Some(status)) => {
                 let name = self.nodes[idx].spec.name.clone();
+                let trigger_andon =
+                    !was_stopping && status != 0 && self.nodes[idx].spec.andon_on_crash;
                 self.nodes[idx].ctrl_fd = None;
                 self.nodes[idx].pidfd = None;
                 self.nodes[idx].state = NodeState::Stopped;
+                self.nodes[idx].andon_frozen = false;
                 // Unpin on unexpected crash so we don't spin-loop restarting (Andon principle).
                 self.nodes[idx].pinned = false;
                 let _ = self.controller.cleanup(&name);
                 self.events.push(SupervisorEvent::Exited {
-                    node: name,
+                    node: name.clone(),
                     pid,
                     status,
                 });
+                if trigger_andon {
+                    let _ = self.pull_andon(
+                        &name,
+                        &format!("unexpected crash (wait_status={status})"),
+                    );
+                }
                 Ok(true)
             }
             Ok(None) => Ok(false),

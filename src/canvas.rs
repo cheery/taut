@@ -53,6 +53,10 @@ pub struct NodeSpec {
     pub sandbox: SandboxMode,
     /// Optional explicit capability pull whitelist (`None` = unconstrained, `Some([])` = leaf node).
     pub pulls: Option<Vec<String>>,
+    /// Automatically pull the Canvas Andon cord if this node crashes unexpectedly.
+    pub andon_on_crash: bool,
+    /// Automatically pull the Canvas Andon cord if this node triggers a PullRejected violation.
+    pub andon_on_reject: bool,
 }
 
 impl NodeSpec {
@@ -70,6 +74,8 @@ impl NodeSpec {
             allow_tcp: false,
             sandbox: SandboxMode::Landlock,
             pulls: None,
+            andon_on_crash: false,
+            andon_on_reject: false,
         }
     }
 }
@@ -77,6 +83,8 @@ impl NodeSpec {
 #[derive(Debug, Clone, Default)]
 pub struct Canvas {
     pub nodes: BTreeMap<String, NodeSpec>,
+    /// Optional Kanban WIP limit on simultaneously pinned root nodes.
+    pub max_pinned: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,9 +110,19 @@ impl Canvas {
         self
     }
 
-    /// Validate declared `pulls` edges (no missing targets, no static cycles) and return
-    /// Reactor-style topological levels (`leaf = 0`, `node = 1 + max(level(dep))`).
+    /// Validate declared `pulls` edges (no missing targets, no static cycles), check `max_pinned`,
+    /// and return Reactor-style topological levels (`leaf = 0`, `node = 1 + max(level(dep))`).
     pub fn validate(&self) -> Result<BTreeMap<String, usize>, ParseError> {
+        if let Some(limit) = self.max_pinned {
+            let pinned_count = self.nodes.values().filter(|n| n.pinned).count();
+            if pinned_count > limit {
+                return Err(ParseError {
+                    message: format!(
+                        "pinned roots ({pinned_count}) exceed canvas max_pinned ({limit})"
+                    ),
+                });
+            }
+        }
         for (name, spec) in &self.nodes {
             if let Some(ref targets) = spec.pulls {
                 for target in targets {
@@ -148,13 +166,7 @@ impl Canvas {
             }
             if line.is_empty() {
                 if !current_lines.is_empty() {
-                    let spec = parse_card(&current_lines)?;
-                    if canvas.nodes.contains_key(&spec.name) {
-                        return Err(ParseError {
-                            message: format!("duplicate node '{}'", spec.name),
-                        });
-                    }
-                    canvas.nodes.insert(spec.name.clone(), spec);
+                    apply_card(&mut canvas, &current_lines)?;
                     current_lines.clear();
                 }
             } else {
@@ -163,18 +175,56 @@ impl Canvas {
         }
 
         if !current_lines.is_empty() {
-            let spec = parse_card(&current_lines)?;
-            if canvas.nodes.contains_key(&spec.name) {
-                return Err(ParseError {
-                    message: format!("duplicate node '{}'", spec.name),
-                });
-            }
-            canvas.nodes.insert(spec.name.clone(), spec);
+            apply_card(&mut canvas, &current_lines)?;
         }
 
         canvas.validate()?;
         Ok(canvas)
     }
+}
+
+fn apply_card(canvas: &mut Canvas, lines: &[&str]) -> Result<(), ParseError> {
+    let is_canvas_card = lines
+        .iter()
+        .any(|l| l.starts_with("canvas:") || l.starts_with("max_pinned:"))
+        && !lines.iter().any(|l| l.starts_with("node:"));
+
+    if is_canvas_card {
+        for line in lines {
+            let (key, val) = line.split_once(':').ok_or_else(|| ParseError {
+                message: format!("expected 'key: value', got '{line}'"),
+            })?;
+            match key.trim() {
+                "canvas" => {}
+                "max_pinned" => {
+                    let v = val.trim();
+                    if v == "unlimited" {
+                        canvas.max_pinned = None;
+                    } else {
+                        let n: usize = v.parse().map_err(|_| ParseError {
+                            message: format!("invalid integer for max_pinned: '{v}'"),
+                        })?;
+                        canvas.max_pinned = Some(n);
+                    }
+                }
+                other => {
+                    return Err(ParseError {
+                        message: format!("unknown canvas field '{other}'"),
+                    });
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let spec = parse_card(lines)?;
+    if canvas.nodes.contains_key(&spec.name) {
+        return Err(ParseError {
+            message: format!("duplicate node '{}'", spec.name),
+        });
+    }
+    canvas.nodes.insert(spec.name.clone(), spec);
+    Ok(())
 }
 
 fn dfs_level(
@@ -229,6 +279,8 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let mut allow_tcp = false;
     let mut sandbox = SandboxMode::Landlock;
     let mut pulls: Option<Vec<String>> = None;
+    let mut andon_on_crash = false;
+    let mut andon_on_reject = false;
 
     for line in lines {
         let (key, val) = line.split_once(':').ok_or_else(|| ParseError {
@@ -319,6 +371,12 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
                     }
                 }
             }
+            "andon_on_crash" => {
+                andon_on_crash = parse_bool("andon_on_crash", val)?;
+            }
+            "andon_on_reject" => {
+                andon_on_reject = parse_bool("andon_on_reject", val)?;
+            }
             other => {
                 return Err(ParseError {
                     message: format!("unknown field '{other}'"),
@@ -347,6 +405,8 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         allow_tcp,
         sandbox,
         pulls,
+        andon_on_crash,
+        andon_on_reject,
     })
 }
 
@@ -442,5 +502,23 @@ pulls: a
 "#;
         let err = Canvas::parse(src).unwrap_err();
         assert!(err.message.contains("static pull cycle"), "{err}");
+    }
+
+    #[test]
+    fn rejects_initial_pins_exceeding_max_pinned() {
+        let src = r#"
+canvas: default
+max_pinned: 1
+
+node: a
+cmd: /bin/true
+pinned: true
+
+node: b
+cmd: /bin/true
+pinned: true
+"#;
+        let err = Canvas::parse(src).unwrap_err();
+        assert!(err.message.contains("exceed canvas max_pinned"), "{err}");
     }
 }

@@ -31,7 +31,7 @@ fn main() -> io::Result<()> {
             let canvas_path = require_arg(
                 &args,
                 2,
-                "taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]",
+                "taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--max-pinned <n>]",
             )?;
             let sock_path = parse_flag(&args[3..], "--sock")
                 .map(PathBuf::from)
@@ -39,13 +39,36 @@ fn main() -> io::Result<()> {
             let cgroup_arg = parse_flag(&args[3..], "--cgroup-root").map(PathBuf::from);
             let log_arg = parse_flag(&args[3..], "--log").map(PathBuf::from);
             let snap_arg = parse_flag(&args[3..], "--snapshots").map(PathBuf::from);
-            let canvas = load_canvas(canvas_path)?;
+            let max_pinned = parse_flag(&args[3..], "--max-pinned")
+                .map(|v| {
+                    v.parse::<usize>().map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid --max-pinned '{v}'"))
+                    })
+                })
+                .transpose()?;
+            let mut canvas = load_canvas(canvas_path)?;
+            if let Some(n) = max_pinned {
+                canvas.max_pinned = Some(n);
+                canvas
+                    .validate()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            }
             with_backend(cgroup_arg, |controller| {
                 run_daemon(canvas, controller, sock_path, log_arg, snap_arg)
             })
         }
         Some("status") => run_simple_cmd(&args[2..], "STATUS"),
         Some("graph") => run_simple_cmd(&args[2..], "GRAPH"),
+        Some("wip") => {
+            let val = require_arg(&args, 2, "taut wip <n|unlimited> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("WIP {val}"))
+        }
+        Some("andon") => run_simple_cmd(&args[2..], "ANDON"),
+        Some("andon-pull") => {
+            let reason = require_arg(&args, 2, "taut andon-pull <reason> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("ANDON_PULL {reason}"))
+        }
+        Some("andon-clear") => run_simple_cmd(&args[2..], "ANDON_CLEAR"),
         Some("events") => run_simple_cmd(&args[2..], "EVENTS"),
         Some("shutdown") => run_simple_cmd(&args[2..], "SHUTDOWN"),
         Some("pin") => {
@@ -133,7 +156,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
-    eprintln!("  taut status | graph | events | watch | shutdown [--sock <path>]");
+    eprintln!("  taut status | graph | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
     eprintln!("  taut pin <node> | unpin <node> | reload <canvas_file> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <node> | tx-commit <node> | tx-rollback <node> [--sock <path>]");

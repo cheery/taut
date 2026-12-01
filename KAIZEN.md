@@ -68,3 +68,19 @@ Append-only record of verified learnings, invalidated assumptions, environment f
 - **What we built**: Static DAG validation + Reactor-style topological levels (`pulls:` field + quoted `cmd:` args in [`src/canvas.rs`](src/canvas.rs)), runtime active-lease cycle detection (`detect_runtime_cycle`), manifest capability pull ACLs (`pulls: none` / whitelist), `PullRejected` events, `GRAPH` (`taut graph`) view sorted by `(level, name)`, `demo_node relay`, and [`examples/chain.canvas`](examples/chain.canvas).
 - **Test hygiene lesson**: In integration tests using a `Drop` guard that sends `SHUTDOWN` over a Unix socket inside a temp dir, always `drop(daemon)` *before* `fs::remove_dir_all(&root)` — removing the dir first unlinks the socket and causes `Drop` to block on `child.wait()`. Added a 2s bounded kill fallback in `DaemonGuard` as defensive Poka-Yoke.
 - **Test suite**: 18/18 passing (9 unit + 9 real-process integration tests) in ~0.38s for Spike 5, zero external crates, zero warnings.
+
+## 2026-12-01 — Session 1 (cont.): Spike 6 Verified (Andon Cord)
+
+- **What we built**: Full Andon stop-the-line mechanism (`AndonState`, `andon_on_crash`, `andon_on_reject`, `TautClient::pull_andon`, `ANDON` / `ANDON_PULL` / `ANDON_CLEAR` control & CLI commands).
+- **Key invariants verified**:
+  - Pulling Andon immediately freezes all `Running` nodes (`andon_frozen = true`) and pauses cooldown expiry timers so crime-scene state stays preserved for human inspection (`STATUS`, `SNAPSHOT`, `RESTORE`, `TX_ROLLBACK` remain usable).
+  - Component-initiated `ANDON <reason>` replies `OK andon pulled` *before* freezing the caller so the caller does not block indefinitely on its control socket.
+  - `ANDON_CLEAR` thaws `andon_frozen` nodes with their exact same PIDs and unblocks `PIN`/`PULL`/`TX_BEGIN`/`RELOAD`.
+- **Test suite**: 20/20 passing (0.09s for Spike 6 integration tests), zero warnings.
+
+## 2026-12-01 — Session 1 (cont.): Spike 7 Verified — Phase 1 Complete
+
+- **What we built**: Declarative Canvas header card (`canvas:` / `max_pinned:`), `--max-pinned` CLI flag, live `WIP <n|unlimited>` command, `WipLimitHit` event, and static + runtime root WIP enforcement in [`src/canvas.rs`](src/canvas.rs) and [`src/supervisor.rs`](src/supervisor.rs).
+- **Design principle validated**: Kanban WIP limits bound **pinned Canvas roots** (active top-level work items), NOT transitively pulled dependencies — so one pinned agent task pulling 2–3 helper services still counts as WIP = 1.
+- **Phase 1 milestone**: All 5 founding Lean pillars (Pull/Canvas GC + Hysteresis, Poka-Yoke Landlock + Transactions, Kaizen Journal + Time-Travel, Andon Cord, Kanban WIP Limits) are implemented in zero-dependency Rust (`rustc 1.97.1`) and verified by **22/22 passing tests** (10 unit + 12 real-process integration tests) plus live Ubuntu 26.04 rootless `cgroup v2` + Landlock ABI 8 runs.
+- **Process Kaizen reflection**: Single-file `KANBAN.md` with strict WIP=1 worked smoothly through all 7 vertical slices in Session 1 without friction or stale board cards; keep this structure for Phase 2.

@@ -18,8 +18,8 @@ Taut starts as a lightweight user-space supervisor daemon on standard Linux rath
 
 ## Status
 
-**Phase 1 — Spike 5 Complete (Multi-Hop Pull DAG, Cycle Guard, Landlock ABI 8, Control Plane, Transactional Snapshots & Kaizen Journal).**
-v1 leads with a **strictly rootless Canvas Supervisor in Rust** for Taut-native components (see [`docs/decisions/0001-v1-scope-canvas-supervisor.md`](docs/decisions/0001-v1-scope-canvas-supervisor.md) and [`0002-state-and-effect-boundaries.md`](docs/decisions/0002-state-and-effect-boundaries.md)). Active work and next pull live in [`KANBAN.md`](KANBAN.md).
+**Phase 1 Complete — All 5 Lean Pillars Implemented & Verified (22/22 Tests, Zero External Crates).**
+Rootless Rust Canvas Supervisor with `cgroup v2` freeze/thaw, Landlock ABI 8 state & TCP confinement, live `SOCK_SEQPACKET` control plane & hot reload, freeze-consistent transactional snapshots & Kaizen journal, multi-hop DAG cycle guard & Reactor levels, Andon Cord stop-the-line halts, and Kanban root WIP limits. See [`KANBAN.md`](KANBAN.md) for Phase 2 candidates and [`docs/decisions/`](docs/decisions/README.md) for founding ADRs.
 
 ### Quick Demo
 
@@ -30,11 +30,14 @@ cargo build
 # Terminal 1 — 3-hop DAG (entry -> relay -> store) with real rootless cgroup.freeze + Landlock ABI 8:
 systemd-run --user --scope -p Delegate=yes -- \
   ./target/debug/taut daemon examples/chain.canvas \
-  --sock /tmp/taut-chain.sock --log /tmp/taut-kaizen.log --snapshots /tmp/taut-snaps
+  --sock /tmp/taut-chain.sock --log /tmp/taut-kaizen.log --snapshots /tmp/taut-snaps --max-pinned 1
 
-# Terminal 2 — Pin root, inspect topological DAG, transact/rollback, and watch transitive GC:
+# Terminal 2 — Control the live Canvas (pull, inspect DAG, transact, Andon halt/clear, WIP):
 ./target/debug/taut pin entry --sock /tmp/taut-chain.sock
 ./target/debug/taut graph --sock /tmp/taut-chain.sock
+./target/debug/taut andon-pull "manual-check" --sock /tmp/taut-chain.sock
+./target/debug/taut status --sock /tmp/taut-chain.sock
+./target/debug/taut andon-clear --sock /tmp/taut-chain.sock
 ./target/debug/taut unpin entry --sock /tmp/taut-chain.sock
 ./target/debug/taut journal /tmp/taut-kaizen.log
 ./target/debug/taut shutdown --sock /tmp/taut-chain.sock

@@ -106,6 +106,22 @@ impl TautClient {
         })
     }
 
+    /// Pull the Canvas Andon cord from inside a Taut-native component, halting the line for human inspection.
+    pub fn pull_andon(&self, reason: &str) -> io::Result<()> {
+        linux::send_text(self.ctrl_fd.as_raw_fd(), &format!("ANDON {reason}"))?;
+        let Some((bytes, _)) = linux::recv_packet_with_fds(self.ctrl_fd.as_raw_fd())? else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "supervisor closed control socket",
+            ));
+        };
+        let msg = String::from_utf8_lossy(&bytes);
+        if let Some(err) = msg.strip_prefix("ERR ") {
+            return Err(io::Error::other(err.to_string()));
+        }
+        Ok(())
+    }
+
     /// Block waiting for the supervisor to deliver an incoming peer connection (`ACCEPT <caller>`).
     /// Returns `Ok(None)` when the supervisor closes the control socket.
     pub fn accept(&self) -> io::Result<Option<(String, OwnedFd)>> {

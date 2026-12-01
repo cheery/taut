@@ -105,6 +105,37 @@ pub fn format_event_card(seq: usize, ev: &SupervisorEvent) -> String {
                 "seq: {seq}\nevent: tx_rolled_back\nnode: {node}\ntx_id: {tx_id}\nrestored_snap: {restored_snap}"
             )
         }
+        SupervisorEvent::AndonPulled {
+            source,
+            reason,
+            frozen_nodes,
+        } => {
+            let frozen = if frozen_nodes.is_empty() {
+                "none".to_string()
+            } else {
+                frozen_nodes.join(", ")
+            };
+            format!(
+                "seq: {seq}\nevent: andon_pulled\nsource: {source}\nreason: {reason}\nfrozen_nodes: {frozen}"
+            )
+        }
+        SupervisorEvent::AndonCleared { resumed_nodes } => {
+            let resumed = if resumed_nodes.is_empty() {
+                "none".to_string()
+            } else {
+                resumed_nodes.join(", ")
+            };
+            format!("seq: {seq}\nevent: andon_cleared\nresumed_nodes: {resumed}")
+        }
+        SupervisorEvent::WipLimitHit {
+            node,
+            current,
+            limit,
+        } => {
+            format!(
+                "seq: {seq}\nevent: wip_limit_hit\nnode: {node}\ncurrent: {current}\nlimit: {limit}"
+            )
+        }
     }
 }
 
