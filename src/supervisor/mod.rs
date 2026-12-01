@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::bundle;
 use crate::canvas::{Canvas, NodeSpec, SandboxMode, SeccompMode, Wire};
 use crate::card::LogicalTag;
 use crate::client::{TAUT_CTRL_FD_ENV, TAUT_STATE_DIR_ENV};
@@ -1063,7 +1064,10 @@ impl<C: ProcessController> Supervisor<C> {
     fn spawn_node(&mut self, idx: usize) -> io::Result<()> {
         let spec = &self.nodes[idx].spec;
 
-        // Verify pinned executable SHA-256 content digest BEFORE allocating fds or forking.
+        // Verify full Taut bundle integrity (all files + Merkle digest) or pinned binary SHA-256 BEFORE fork().
+        if let Some(ref bdir) = spec.bundle_dir {
+            bundle::verify_bundle_dir(bdir, spec.bundle_sha256.as_deref())?;
+        }
         if let Some(ref expected_hex) = spec.sha256 {
             sha256::verify_executable_sha256(&spec.program, expected_hex)?;
         }
@@ -1086,6 +1090,12 @@ impl<C: ProcessController> Supervisor<C> {
         let landlock_ruleset = match spec.sandbox {
             SandboxMode::Landlock => {
                 let mut policy = LandlockPolicy::for_component(&spec.program);
+                if let Some(ref bdir) = spec.bundle_dir {
+                    let lib_dir = bdir.join("lib");
+                    if lib_dir.is_dir() {
+                        policy.exec_paths.push(lib_dir);
+                    }
+                }
                 policy.ro_paths.extend(spec.ro_paths.iter().cloned());
                 policy.rw_paths.extend(spec.rw_paths.iter().cloned());
                 if let Some(ref sd) = resolved_state_dir {

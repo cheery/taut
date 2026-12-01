@@ -13,6 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::bundle;
 use crate::canvas::{Canvas, SandboxMode, SeccompMode};
 use crate::freezer::ProcessController;
 use crate::sha256;
@@ -220,11 +221,15 @@ pub fn verify_canvas<C: ProcessController>(
         };
         let started = Instant::now();
 
-        // 1. Preflight check: executable exists, is executable, and matches pinned sha256 (if set).
-        let preflight_res = match spec.sha256 {
-            Some(ref expected) => sha256::verify_executable_sha256(&spec.program, expected),
-            None => sha256::resolve_executable(&spec.program),
+        // 1. Preflight check: full bundle integrity (if bundled), executable exists, and sha256 matches.
+        let bundle_ok = match spec.bundle_dir {
+            Some(ref bdir) => bundle::verify_bundle_dir(bdir, spec.bundle_sha256.as_deref()).map(|_| ()),
+            None => Ok(()),
         };
+        let preflight_res = bundle_ok.and_then(|()| match spec.sha256 {
+            Some(ref expected) => sha256::verify_executable_sha256(&spec.program, expected).map(|_| ()),
+            None => sha256::resolve_executable(&spec.program).map(|_| ()),
+        });
         if let Err(reason) = preflight_res {
             results.push(NodeVerifyResult {
                 node: node_name,

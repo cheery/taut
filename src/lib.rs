@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod canvas;
 pub mod card;
 pub mod client;

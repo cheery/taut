@@ -22,6 +22,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::bundle;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SandboxMode {
     /// Enforce Linux Landlock confinement (no hidden writes, TCP denied unless opted in, IPC scoped).
@@ -117,6 +119,10 @@ pub struct NodeSpec {
     pub seccomp: SeccompMode,
     /// Optional pinned lowercase 64-char SHA-256 hex digest of the executable verified before `exec`.
     pub sha256: Option<String>,
+    /// Optional content-addressed Taut bundle directory (`bundle:` field).
+    pub bundle_dir: Option<PathBuf>,
+    /// Optional pinned root Merkle SHA-256 of the Taut bundle verified before `exec`.
+    pub bundle_sha256: Option<String>,
     /// Capability pull policy (default-deny `AllowList([])` unless targets or `any` are declared).
     pub pulls: PullPolicy,
     /// Automatically pull the Canvas Andon cord if this node crashes unexpectedly.
@@ -151,6 +157,8 @@ impl NodeSpec {
             sandbox: SandboxMode::Landlock,
             seccomp: SeccompMode::Baseline,
             sha256: None,
+            bundle_dir: None,
+            bundle_sha256: None,
             pulls: PullPolicy::default(),
             andon_on_crash: false,
             andon_on_reject: false,
@@ -492,6 +500,7 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let mut name: Option<String> = None;
     let mut program: Option<String> = None;
     let mut args: Vec<String> = Vec::new();
+    let mut explicit_args = false;
     let mut env: Vec<(String, String)> = Vec::new();
     let mut pinned = false;
     let mut cooldown_ms: u64 = 0;
@@ -502,6 +511,7 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let mut sandbox = SandboxMode::Landlock;
     let mut seccomp = SeccompMode::Baseline;
     let mut sha256: Option<String> = None;
+    let mut bundle_spec: Option<String> = None;
     let mut pulls = PullPolicy::default();
     let mut andon_on_crash = false;
     let mut andon_on_reject = false;
@@ -534,6 +544,19 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
                 })?;
                 program = Some(prog);
                 args = parts.collect();
+                explicit_args = true;
+            }
+            "args" => {
+                args = split_cmd_args(val)?;
+                explicit_args = true;
+            }
+            "bundle" => {
+                if val.is_empty() {
+                    return Err(ParseError {
+                        message: "empty 'bundle' field".to_string(),
+                    });
+                }
+                bundle_spec = Some(val.to_string());
             }
             "pinned" => {
                 pinned = parse_bool("pinned", val)?;
@@ -698,8 +721,74 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     let name = name.ok_or_else(|| ParseError {
         message: "card missing required 'node' field".to_string(),
     })?;
+
+    let mut bundle_dir: Option<PathBuf> = None;
+    let mut bundle_sha256: Option<String> = None;
+
+    if let Some(ref bspec) = bundle_spec {
+        if program.is_some() {
+            return Err(ParseError {
+                message: format!("node '{name}' cannot specify both 'cmd' and 'bundle'"),
+            });
+        }
+        let (dir, expected_sha) =
+            bundle::resolve_bundle_ref(bspec, None).map_err(|e| ParseError {
+                message: format!("node '{name}' bundle error: {e}"),
+            })?;
+        let manifest = bundle::load_bundle_manifest(&dir).map_err(|e| ParseError {
+            message: format!("node '{name}' bundle manifest error: {e}"),
+        })?;
+        let entry_path = dir.join(&manifest.entry);
+        program = Some(entry_path.to_string_lossy().into_owned());
+        if sha256.is_none() {
+            sha256 = Some(manifest.entry_sha256.clone());
+        }
+        if !explicit_args
+            && let Some(ref m_args) = manifest.args
+        {
+            args = split_cmd_args(m_args)?;
+        }
+        if verify_card.is_none() {
+            verify_card = manifest.verify_card.clone();
+        }
+        if verify_expect.is_none() && verify_card.is_some() {
+            verify_expect = manifest.verify_expect.clone();
+        }
+        if limits.memory_max.is_none()
+            && let Some(ref mem) = manifest.memory_max
+        {
+            limits.memory_max = Some(parse_byte_size(mem)?);
+        }
+        if limits.pids_max.is_none()
+            && let Some(ref p) = manifest.pids_max
+        {
+            let n: u64 = p.parse().map_err(|_| ParseError {
+                message: format!("invalid bundle pids_max '{p}'"),
+            })?;
+            limits.pids_max = Some(n);
+        }
+        if limits.cpu_max.is_none()
+            && let Some(ref c) = manifest.cpu_max
+        {
+            limits.cpu_max = Some(parse_cpu_max(c)?);
+        }
+        ro_paths.push(dir.clone());
+        env.push((
+            bundle::TAUT_BUNDLE_DIR_ENV.to_string(),
+            dir.to_string_lossy().into_owned(),
+        ));
+        if manifest.has_libs {
+            env.push((
+                "LD_LIBRARY_PATH".to_string(),
+                dir.join("lib").to_string_lossy().into_owned(),
+            ));
+        }
+        bundle_sha256 = Some(expected_sha.unwrap_or(manifest.bundle_sha256));
+        bundle_dir = Some(dir);
+    }
+
     let program = program.ok_or_else(|| ParseError {
-        message: format!("node '{name}' missing required 'cmd' field"),
+        message: format!("node '{name}' missing required 'cmd' or 'bundle' field"),
     })?;
     if verify_expect.is_some() && verify_card.is_none() {
         return Err(ParseError {
@@ -721,6 +810,8 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         sandbox,
         seccomp,
         sha256,
+        bundle_dir,
+        bundle_sha256,
         pulls,
         andon_on_crash,
         andon_on_reject,

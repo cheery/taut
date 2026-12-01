@@ -194,3 +194,11 @@ Append-only record of verified learnings, invalidated assumptions, environment f
 - **What we built**: Zero-dep [`src/top.rs`](src/top.rs) + `taut top [--once] [--interval-ms <ms>] [--no-color]` CLI in [`src/main.rs`](src/main.rs).
 - **Calm Computing design verified**: Multiplexes the daemon's `WATCH` fd via `poll()` (zero busy-polling when idle, immediate wakeup on live events), seeds recent history from `EVENTS`, renders Running/Frozen/Stopped footprint + aggregated `memory_current` + WIP + Andon status + concise single-line event summaries, respects `NO_COLOR`, and exits cleanly on `SIGINT`/`SIGTERM` or daemon EOF.
 - **Test suite**: 52/52 passing (24 unit + 28 real-process integration tests including [`tests/p4_3_top_dashboard.rs`](tests/p4_3_top_dashboard.rs)), 0 external crates, 0 compiler warnings.
+
+## 2026-12-01 — Session 2 (cont.): P4.4 Verified (Content-Addressed Taut Bundles `taut pack` & `bundle:`)
+
+- **What we built**: Zero-dep [`src/bundle.rs`](src/bundle.rs) (`store/sha256-<merkle>/` with `manifest.card`, `bin/`, optional `lib/` via `--bundle-libs`/`--lib` auto-wired with `LD_LIBRARY_PATH`, and `share/` assets via `TAUT_BUNDLE_DIR`), `bundle:` & `args:` in [`src/canvas.rs`](src/canvas.rs) inheriting manifest defaults (`args`, `verify_card`, `verify_expect`, budgets), pre-exec + `taut verify` full Merkle & per-file SHA-256 verification, `bundle:` surfacing in `INSPECT`, and `taut pack` / `taut bundles` / `taut bundle-verify` CLI.
+- **Kernel Poka-Yoke details verified**:
+  - **Landlock `exec_paths` for bundled `.so` libs**: `dlopen`/`mmap(PROT_EXEC)` requires `LANDLOCK_ACCESS_FS_EXECUTE` on `<bundle_dir>/lib`, while `<bundle_dir>` itself stays strictly read-only (`ro_paths`) — verified in-process writes into `$TAUT_BUNDLE_DIR` fail at the kernel boundary (`EACCES`).
+  - **Zero `userns`/AppArmor friction**: Bundles run on standard Ubuntu 26.04 with `apparmor_restrict_unprivileged_userns=1` using only Landlock + `seccomp-bpf` + SHA-256 + `cgroup v2`.
+- **Test suite**: 54/54 passing (25 unit + 29 real-process integration tests including [`tests/p4_4_taut_bundles.rs`](tests/p4_4_taut_bundles.rs)), 0 external crates, 0 compiler warnings.

@@ -300,6 +300,10 @@ impl<C: ProcessController> Supervisor<C> {
             "sha256: {}",
             spec.sha256.as_deref().unwrap_or("unpinned")
         ));
+        if let Some(ref bdir) = spec.bundle_dir {
+            let bhash = spec.bundle_sha256.as_deref().unwrap_or("unknown");
+            lines.push(format!("bundle: sha256:{bhash} ({})", bdir.display()));
+        }
 
         let sandbox_str = match spec.sandbox {
             SandboxMode::Landlock => "landlock",
@@ -322,6 +326,12 @@ impl<C: ProcessController> Supervisor<C> {
 
         // Effective Landlock paths (baseline component paths + declared ro/rw + state_dir).
         let mut policy = LandlockPolicy::for_component(&spec.program);
+        if let Some(ref bdir) = spec.bundle_dir {
+            let lib_dir = bdir.join("lib");
+            if lib_dir.is_dir() {
+                policy.exec_paths.push(lib_dir);
+            }
+        }
         policy.ro_paths.extend(spec.ro_paths.iter().cloned());
         policy.rw_paths.extend(spec.rw_paths.iter().cloned());
         if let Some(ref sd) = spec.state_dir {

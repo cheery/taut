@@ -3,6 +3,10 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use taut::bundle::{
+    PackOptions, default_store_dir, list_bundles, pack_bundle, resolve_bundle_ref,
+    verify_bundle_dir,
+};
 use taut::canvas::{Canvas, ResourceLimits};
 use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_card, send_command};
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
@@ -331,6 +335,61 @@ fn main() -> io::Result<()> {
             Ok(())
         }
         Some("service") => run_service_cmd(&args[2..]),
+        Some("pack") => run_pack_cmd(&args[2..]),
+        Some("bundles") => {
+            let store = match parse_flag(&args[2..], "--store") {
+                Some(d) => PathBuf::from(d),
+                None => default_store_dir()?,
+            };
+            let items = list_bundles(&store)?;
+            if items.is_empty() {
+                println!("bundles: 0\nstore: {}", store.display());
+            } else {
+                let mut cards = vec![format!(
+                    "bundles: {}\nstore: {}",
+                    items.len(),
+                    store.display()
+                )];
+                for (path, m) in items {
+                    cards.push(format!(
+                        "name: {}\nbundle: sha256:{}\nentry: {}\nfiles: {}\nhas_libs: {}\npath: {}",
+                        m.name,
+                        m.bundle_sha256,
+                        m.entry,
+                        m.files.len(),
+                        m.has_libs,
+                        path.display()
+                    ));
+                }
+                println!("{}", cards.join("\n\n"));
+            }
+            Ok(())
+        }
+        Some("bundle-verify") => {
+            let target = require_arg(
+                &args,
+                2,
+                "taut bundle-verify <sha256:<hex>|dir> [--store <dir>]",
+            )?;
+            let store = parse_flag(&args[3..], "--store").map(PathBuf::from);
+            let (dir, expected) = resolve_bundle_ref(target, store.as_deref())?;
+            match verify_bundle_dir(&dir, expected.as_deref()) {
+                Ok(m) => {
+                    println!(
+                        "bundle_verify: pass\nname: {}\nbundle: sha256:{}\nfiles: {}\npath: {}",
+                        m.name,
+                        m.bundle_sha256,
+                        m.files.len(),
+                        dir.display()
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    println!("bundle_verify: fail\nerror: {e}\npath: {}", dir.display());
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("mcp-config") => {
             let sock = sock_from_args(&args[2..]);
             let mcp_bin = match parse_flag(&args[2..], "--bin") {
@@ -371,9 +430,77 @@ fn print_usage() {
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
     eprintln!("  taut journal <log_file> | hash <binary> | mcp-config [--sock <path>]");
+    eprintln!("  taut pack <binary> --name <name> [--store <dir>] [--args <str>] [--lib <so>]* [--asset <file>]* [--bundle-libs] [--verify-card <card>] [--verify-expect <str>]");
+    eprintln!("  taut bundles [--store <dir>] | bundle-verify <sha256:<hex>|dir> [--store <dir>]");
     eprintln!("  taut service render|install <canvas_file> [--name <unit>] [--unit-dir <dir>] [--state-dir <dir>] [--sock <path>] [--enable]");
     eprintln!("  taut service uninstall [--name <unit>] [--unit-dir <dir>]");
     eprintln!("  taut replay <journal_file> --canvas <file> --from <seq> [--snapshots <dir>] [--call <node> <card> | --react <spec>] [--apply]");
+}
+
+fn run_pack_cmd(args: &[String]) -> io::Result<()> {
+    let usage = "taut pack <binary> --name <name> [--store <dir>] [--args <str>] [--lib <so>]* [--asset <file>]* [--bundle-libs] [--verify-card <card>] [--verify-expect <str>] [--memory-max <sz>] [--pids-max <n>] [--cpu-max <v>]";
+    let binary = args
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("usage: {usage}")))?;
+    let flags = &args[1..];
+    let name = parse_flag(flags, "--name")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            binary
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("component")
+                .to_string()
+        });
+    let store_dir = match parse_flag(flags, "--store") {
+        Some(d) => PathBuf::from(d),
+        None => default_store_dir()?,
+    };
+    let opts = PackOptions {
+        name,
+        binary,
+        store_dir,
+        args: parse_flag(flags, "--args").map(str::to_string),
+        libs: parse_multi_flag(flags, "--lib"),
+        assets: parse_multi_flag(flags, "--asset"),
+        bundle_libs: flags.iter().any(|a| a == "--bundle-libs"),
+        verify_card: parse_flag(flags, "--verify-card").map(str::to_string),
+        verify_expect: parse_flag(flags, "--verify-expect").map(str::to_string),
+        memory_max: parse_flag(flags, "--memory-max").map(str::to_string),
+        pids_max: parse_flag(flags, "--pids-max").map(str::to_string),
+        cpu_max: parse_flag(flags, "--cpu-max").map(str::to_string),
+    };
+    let packed = pack_bundle(&opts)?;
+    println!(
+        "bundle: sha256:{}\nname: {}\nentry: {}\nentry_sha256: {}\nfiles: {}\nbytes: {}\nhas_libs: {}\ndeduplicated: {}\npath: {}",
+        packed.manifest.bundle_sha256,
+        packed.manifest.name,
+        packed.manifest.entry,
+        packed.manifest.entry_sha256,
+        packed.manifest.files.len(),
+        packed.total_bytes,
+        packed.manifest.has_libs,
+        packed.deduplicated,
+        packed.dir.display()
+    );
+    Ok(())
+}
+
+fn parse_multi_flag(args: &[String], flag: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag
+            && let Some(val) = args.get(i + 1)
+        {
+            out.push(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn run_service_cmd(args: &[String]) -> io::Result<()> {

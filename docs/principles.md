@@ -20,9 +20,10 @@ Every principle below is tracked honestly against **what is verified today** and
 
 - **Verified today**:
   - **`taut verify <canvas> [--node <name>]`** & standalone **`taut_verify`** MCP tool ([`src/verify.rs`](src/verify.rs)): runs an isolated, disposable preflight + launch/contract (`verify_card:`/`verify_expect:`) smoke test inside a temporary `state_dir`, Landlock confinement (with host `rw_path` stripped), and safe default cgroup v2 resource budgets, surfacing `stderr_tail` on failure and discarding all temporary state with `host_residue: none`.
-  - Taut's own 40-test suite (unit + real-process integration) runs in ~2 seconds.
+  - Composes directly with **Content-Addressed Taut Bundles** (`taut pack` + `bundle: sha256:<hex>`): verifies full Merkle/per-file integrity and inherited smoke contracts before adopting any new bundle.
+  - Taut's own 54-test suite (unit + real-process integration) runs in seconds.
 - **Open goals**:
-  - Pair with reproducible tool packaging (Nix/OCI/content-addressed bundles) once chosen.
+  - Optional remote/P2P bundle fetch & signature trust rings once multi-machine sharing is needed.
 
 ## 3. Secure by Design
 *Security is a default architectural property, not an afterthought.*
@@ -99,8 +100,9 @@ Every principle below is tracked honestly against **what is verified today** and
 
 - **Verified today**:
   - Declarative `.canvas` files fully describe nodes, ports, wires, Landlock bounds, resource budgets, and WIP limits.
+  - **Content-Addressed Taut Bundles** ([`src/bundle.rs`](../src/bundle.rs), `taut pack`, `taut bundles`, `taut bundle-verify`, `bundle: sha256:<digest>`): compact, zero-lock-in `store/sha256-<merkle>/` directories bundling executable, optional non-core `.so` libraries (`--bundle-libs`, auto-wired via `LD_LIBRARY_PATH` + Landlock `exec_paths`), read-only `share/` assets (`TAUT_BUNDLE_DIR`), and inherited manifest defaults — verified cryptographically before `execve` with zero userns/AppArmor friction.
 - **Open goals**:
-  - Pair declarative Canvases with content-addressed tool/artifact descriptors (hashes / immutable bundles) so moving a Canvas across machines reproduces identical behavior without drift.
+  - Optional archive export/import (`taut bundle export/import` `.tar`) for single-file transfer between machines.
 
 ## 12. Calm Computing & Energy Efficiency
 *Respect human attention and machine energy: zero background noise, zero runaway WIP.*
