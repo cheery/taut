@@ -387,7 +387,7 @@ pub fn send_packet_with_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::R
 /// Receive a framed message and any attached `SCM_RIGHTS` fds from a `SOCK_SEQPACKET` socket.
 /// Returns `Ok(None)` on clean EOF (peer closed).
 pub fn recv_packet_with_fds(sock: RawFd) -> io::Result<Option<(Vec<u8>, Vec<OwnedFd>)>> {
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; 65536];
     let mut iov = IoVec {
         iov_base: buf.as_mut_ptr() as *mut c_void,
         iov_len: buf.len(),

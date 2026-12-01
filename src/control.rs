@@ -13,6 +13,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
+use crate::client::CapabilityHandle;
 use crate::linux;
 use crate::supervisor::SupervisorEvent;
 
@@ -275,4 +276,33 @@ pub fn recv_watch_card(fd: &OwnedFd) -> io::Result<Option<String>> {
             .map(Some)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
     }
+}
+
+/// Pull a live capability handle (`data_fd` + kernel `lease_fd`) to `node` directly from an
+/// external CLI or agent over the `taut daemon` control socket (`SCM_RIGHTS`).
+///
+/// Dropping the returned [`CapabilityHandle`] immediately closes the kernel lease and signals
+/// loss of demand to the supervisor (`POLLHUP`).
+pub fn pull_external(sock_path: &Path, node: &str) -> io::Result<CapabilityHandle> {
+    let fd = linux::seqpacket_connect(sock_path)?;
+    linux::send_text(fd.as_raw_fd(), &format!("PULL {node}"))?;
+    let Some((bytes, mut fds)) = linux::recv_packet_with_fds(fd.as_raw_fd())? else {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "daemon closed control connection",
+        ));
+    };
+    let msg = String::from_utf8_lossy(&bytes);
+    if let Some(err) = msg.strip_prefix("ERR ") {
+        return Err(io::Error::other(err.to_string()));
+    }
+    if !msg.starts_with("GRANT ") || fds.len() != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected daemon pull reply '{msg}' with {} fds", fds.len()),
+        ));
+    }
+    let lease_fd = fds.pop().unwrap();
+    let data_fd = fds.pop().unwrap();
+    Ok(CapabilityHandle::new(data_fd, lease_fd))
 }

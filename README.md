@@ -18,29 +18,27 @@ Taut starts as a lightweight user-space supervisor daemon on standard Linux rath
 
 ## Status
 
-**Phase 1 Complete — All 5 Lean Pillars Implemented & Verified (22/22 Tests, Zero External Crates).**
-Rootless Rust Canvas Supervisor with `cgroup v2` freeze/thaw, Landlock ABI 8 state & TCP confinement, live `SOCK_SEQPACKET` control plane & hot reload, freeze-consistent transactional snapshots & Kaizen journal, multi-hop DAG cycle guard & Reactor levels, Andon Cord stop-the-line halts, and Kanban root WIP limits. See [`KANBAN.md`](KANBAN.md) for Phase 2 candidates and [`docs/decisions/`](docs/decisions/README.md) for founding ADRs.
+**Phase 2 (Track A→B) In Progress — 26/26 Tests, Zero External Crates.**
+Rootless Rust Canvas Supervisor with `cgroup v2` freeze/thaw & resource budgets (`memory_max`, `pids_max`, `cpu_max`, OOM→Andon), Landlock ABI 8 state & TCP confinement, live `SOCK_SEQPACKET` control plane (`taut call`, `watch`, `reload`, `graph`), freeze-consistent transactional snapshots & Kaizen journal, multi-hop DAG cycle guard & Reactor levels, Andon Cord, Kanban root WIP limits, and reusable `taut_shim` adapter for unmodified Linux binaries. See [`KANBAN.md`](KANBAN.md) and [`docs/decisions/`](docs/decisions/README.md).
 
-### Quick Demo
+### Quick Demo — Transactional Sandboxed Shell via `taut_shim` + `taut call`
 
 ```bash
 cargo test
 cargo build
 
-# Terminal 1 — 3-hop DAG (entry -> relay -> store) with real rootless cgroup.freeze + Landlock ABI 8:
+# Terminal 1 — Start live Canvas daemon with real rootless cgroup v2 + Landlock ABI 8:
 systemd-run --user --scope -p Delegate=yes -- \
-  ./target/debug/taut daemon examples/chain.canvas \
-  --sock /tmp/taut-chain.sock --log /tmp/taut-kaizen.log --snapshots /tmp/taut-snaps --max-pinned 1
+  ./target/debug/taut daemon examples/shim.canvas \
+  --sock /tmp/taut-shim.sock --log /tmp/taut-shim.log --snapshots /tmp/taut-shim-snaps
 
-# Terminal 2 — Control the live Canvas (pull, inspect DAG, transact, Andon halt/clear, WIP):
-./target/debug/taut pin entry --sock /tmp/taut-chain.sock
-./target/debug/taut graph --sock /tmp/taut-chain.sock
-./target/debug/taut andon-pull "manual-check" --sock /tmp/taut-chain.sock
-./target/debug/taut status --sock /tmp/taut-chain.sock
-./target/debug/taut andon-clear --sock /tmp/taut-chain.sock
-./target/debug/taut unpin entry --sock /tmp/taut-chain.sock
-./target/debug/taut journal /tmp/taut-kaizen.log
-./target/debug/taut shutdown --sock /tmp/taut-chain.sock
+# Terminal 2 — Run unmodified /bin/sh inside Landlock + Poka-Yoke TX rollback:
+./target/debug/taut tx-begin sh-tool --sock /tmp/taut-shim.sock
+./target/debug/taut call sh-tool "echo hello > note.txt && cat note.txt" --sock /tmp/taut-shim.sock
+./target/debug/taut call sh-tool "echo hack > /tmp/should-fail.txt" --sock /tmp/taut-shim.sock
+./target/debug/taut tx-rollback sh-tool --sock /tmp/taut-shim.sock
+./target/debug/taut call sh-tool "ls -la" --sock /tmp/taut-shim.sock
+./target/debug/taut shutdown --sock /tmp/taut-shim.sock
 ```
 
 ## Repository Map

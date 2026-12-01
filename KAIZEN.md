@@ -94,3 +94,12 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - `attach` writes `memory.max` (+ `memory.swap.max = 0` to prevent silent swap thrashing), `pids.max`, and `cpu.max` *before* moving the child PID into `cgroup.procs`.
   - `reap_node` reads `memory.events` (`oom_kill` / `oom_group_kill`) *before* `cleanup` removes the cgroup dir, emitting `OomKilled` and automatically pulling Andon.
 - **Test suite**: 24/24 passing (11 unit + 13 real-process integration tests), zero warnings; ready for live Ubuntu OOM verification via [`examples/budget.canvas`](examples/budget.canvas).
+
+## 2026-12-01 — Session 1 (cont.): P2.2 Verified (`taut_shim` & External `taut call`)
+
+- **Live P2.1 host check**: User confirmed real rootless `cgroup v2` resource budgets & OOM→Andon worked cleanly on `carbon`.
+- **What we built in P2.2**:
+  - Zero-blocking external `PULL <node>` on the supervisor control socket (`SCM_RIGHTS` passes `[data_fd, lease_fd]` directly to CLI/external agents!) + `taut call <node> <card>` CLI.
+  - Reusable [`src/bin/taut_shim.rs`](src/bin/taut_shim.rs) keeping Taut core strictly Taut-native while adapting unmodified Linux CLI tools (`exec`) and TCP daemons (`daemon --ready-tcp`).
+- **Kernel Poka-Yoke finding**: Subprocesses spawned *inside* an already-Landlocked component (like `taut_shim` calling `Stdio::null()`) open `/dev/null`, which failed with `EACCES (13)` until `/dev/null` was added to `LandlockPolicy::for_component`. Verified Landlock inherits transparently across `fork`/`exec` into unmodified `/bin/sh` and `/usr/bin/python3`.
+- **Test suite**: 26/26 passing (11 unit + 15 real-process integration tests), zero external crates, zero warnings.

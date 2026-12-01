@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use taut::canvas::{Canvas, ResourceLimits};
-use taut::control::{default_socket_path, open_watch, recv_watch_card, send_command};
+use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_card, send_command};
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
 use taut::journal::Journal;
 use taut::linux;
@@ -125,6 +125,18 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
+        Some("call") => {
+            let node = require_arg(&args, 2, "taut call <node> <card> [--sock <path>]")?;
+            let payload = require_arg(&args, 3, "taut call <node> <card> [--sock <path>]")?;
+            let sock = sock_from_args(&args[4..]);
+            let handle = pull_external(&sock, node)?;
+            handle.send_card(payload)?;
+            match handle.recv_card()? {
+                Some(reply) => println!("{reply}"),
+                None => eprintln!("[taut] peer closed connection without reply"),
+            }
+            Ok(())
+        }
         Some("journal") => {
             let path = require_arg(&args, 2, "taut journal <log_file>")?;
             let cards = Journal::read_cards(&PathBuf::from(path))?;
@@ -157,7 +169,7 @@ fn print_usage() {
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut status | graph | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
-    eprintln!("  taut pin <node> | unpin <node> | reload <canvas_file> [--sock <path>]");
+    eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | reload <canvas_file> [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <node> | tx-commit <node> | tx-rollback <node> [--sock <path>]");
     eprintln!("  taut journal <log_file>");

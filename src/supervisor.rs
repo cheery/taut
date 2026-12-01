@@ -991,6 +991,13 @@ impl<C: ProcessController> Supervisor<C> {
             return Ok(());
         }
 
+        if let Some(target_name) = cmd.strip_prefix("PULL ") {
+            let target_name = target_name.trim();
+            self.handle_external_pull_request(fd.as_raw_fd(), target_name)?;
+            self.broadcast_control_events();
+            return Ok(());
+        }
+
         let reply = if cmd == "STATUS" {
             self.format_status_cards()
         } else if cmd == "GRAPH" {
@@ -1530,6 +1537,106 @@ impl<C: ProcessController> Supervisor<C> {
 
         self.events.push(SupervisorEvent::PullGranted {
             from: from_name,
+            to: to_name,
+            lease_id,
+        });
+        Ok(())
+    }
+
+    /// Grant a direct capability (`data_fd` + kernel `lease_fd`) to an external CLI/agent client
+    /// over the control socket without blocking the supervisor event loop.
+    fn handle_external_pull_request(
+        &mut self,
+        client_fd: std::os::fd::RawFd,
+        target_name: &str,
+    ) -> io::Result<()> {
+        if let Err(e) = self.require_no_andon() {
+            let reason = e.to_string();
+            let _ = linux::send_text(client_fd, &format!("ERR {reason}"));
+            self.events.push(SupervisorEvent::PullRejected {
+                from: "external".to_string(),
+                to: target_name.to_string(),
+                reason,
+            });
+            return Ok(());
+        }
+
+        let Some(&target_idx) = self.index.get(target_name) else {
+            let reason = format!("unknown node {target_name}");
+            let _ = linux::send_text(client_fd, &format!("ERR {reason}"));
+            self.events.push(SupervisorEvent::PullRejected {
+                from: "external".to_string(),
+                to: target_name.to_string(),
+                reason,
+            });
+            return Ok(());
+        };
+
+        let (data_a, data_b) = linux::seqpacket_pair()?;
+        let (lease_r, lease_w) = linux::lease_pipe()?;
+
+        let lease_id = self.next_lease_id;
+        self.next_lease_id += 1;
+        let to_name = self.nodes[target_idx].spec.name.clone();
+
+        self.nodes[target_idx].inbound_leases.push(Lease {
+            id: lease_id,
+            from: "external".to_string(),
+            read_fd: lease_r,
+        });
+
+        if let Err(e) = self.reconcile_node(target_idx) {
+            self.nodes[target_idx]
+                .inbound_leases
+                .retain(|l| l.id != lease_id);
+            let _ = linux::send_text(client_fd, &format!("ERR failed to start {to_name}: {e}"));
+            return Ok(());
+        }
+
+        let target_ctrl = match self.nodes[target_idx].ctrl_fd.as_ref() {
+            Some(f) => f.as_raw_fd(),
+            None => {
+                self.nodes[target_idx]
+                    .inbound_leases
+                    .retain(|l| l.id != lease_id);
+                let _ = linux::send_text(client_fd, &format!("ERR {to_name} control unavailable"));
+                return Ok(());
+            }
+        };
+
+        if let Err(e) = linux::send_packet_with_fds(
+            target_ctrl,
+            b"ACCEPT external",
+            &[data_b.as_raw_fd()],
+        ) {
+            self.nodes[target_idx]
+                .inbound_leases
+                .retain(|l| l.id != lease_id);
+            let _ = self.reconcile_node(target_idx);
+            let _ = linux::send_text(client_fd, &format!("ERR accept failed: {e}"));
+            return Ok(());
+        }
+
+        if linux::send_packet_with_fds(
+            client_fd,
+            format!("GRANT {to_name}").as_bytes(),
+            &[data_a.as_raw_fd(), lease_w.as_raw_fd()],
+        )
+        .is_err()
+        {
+            self.nodes[target_idx]
+                .inbound_leases
+                .retain(|l| l.id != lease_id);
+            let _ = self.reconcile_node(target_idx);
+            return Ok(());
+        }
+
+        drop(data_a);
+        drop(data_b);
+        drop(lease_w);
+
+        self.events.push(SupervisorEvent::PullGranted {
+            from: "external".to_string(),
             to: to_name,
             lease_id,
         });

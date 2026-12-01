@@ -29,6 +29,13 @@ pub struct CapabilityHandle {
 }
 
 impl CapabilityHandle {
+    pub(crate) fn new(data_fd: OwnedFd, lease_fd: OwnedFd) -> Self {
+        Self {
+            data_fd,
+            _lease_fd: lease_fd,
+        }
+    }
+
     pub fn send_card(&self, text: &str) -> io::Result<()> {
         linux::send_text(self.data_fd.as_raw_fd(), text)
     }

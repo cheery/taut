@@ -138,10 +138,16 @@ impl LandlockPolicy {
         if let Some(resolved) = resolve_executable(program) {
             exec_paths.push(resolved);
         }
+        // Standard Unix null device (needed by subprocesses opening `Stdio::null()`).
+        let mut rw_paths = Vec::new();
+        let dev_null = PathBuf::from("/dev/null");
+        if dev_null.exists() {
+            rw_paths.push(dev_null);
+        }
         Self {
             exec_paths,
             ro_paths: Vec::new(),
-            rw_paths: Vec::new(),
+            rw_paths,
             deny_tcp: true,
             scope_ipc: true,
         }

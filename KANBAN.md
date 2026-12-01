@@ -12,20 +12,21 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — P2.1 verified in-sandbox; ready for live Ubuntu OOM→Andon verification, commit, and P2.2 `taut-shim`.)*
+*(Empty — P2.2 verified; ready to commit and pull P2.3.)*
 
 ---
 
 ## Ready (Next Pull — Phase 2 Track A→B)
 
-- [ ] **P2.2 — `taut-shim` Adapter Component**: Reusable Taut-native wrapper component bridging `TAUT_CTRL_FD` to unmodified Linux binaries (one-shot tools and socket/HTTP daemons like `llama-server`) without bloating Taut core.
-- [ ] **P2.3 — Multi-Node Atomic Transactions & Real-World Pull Demo**: Subgraph `TX_BEGIN`/`TX_ROLLBACK` + first real workload / agent bridge running on Taut.
+- [ ] **P2.3 — Real-World AI / Tool Bridge (MCP / Agent Step Runner)**: Thin stdio JSON-RPC / MCP server component (`taut_mcp` or `taut_agent_bridge`) sitting cleanly on top of `taut daemon`'s `SOCK_SEQPACKET` control socket so external AI agents can run transactional, Landlock-confined, Andon-gated steps directly on a Taut Canvas.
+- [ ] **P2.4 — Multi-Node Atomic Transactions**: Subgraph `TX_BEGIN`/`TX_ROLLBACK` across multiple Local-Stateful nodes simultaneously.
 
 ---
 
 ## Done (Verified)
 
-- [x] **P2.1 — Rootless cgroup v2 Resource Budgets & OOM→Andon**: Upgraded [`CgroupV2Controller`](src/freezer.rs) to migrate supervisor into `taut-supervisor/` ("no internal processes" rule), enable `+cpu +memory +pids`, apply `memory.max` (+ `memory.swap.max = 0`), `pids.max`, and `cpu.max` before attaching PIDs, expose `memory_current` in `STATUS`, and detect `memory.events` (`oom_kill`) → `OomKilled` + automatic Andon halt. Verified 24/24 tests including [`tests/p2_1_resource_budgets.rs`](tests/p2_1_resource_budgets.rs).
+- [x] **P2.2 — `taut-shim` Adapter Component & External `taut call`**: Added zero-blocking external capability `PULL` (`SCM_RIGHTS` over control socket), `taut call <node> <card>` CLI, `/dev/null` Landlock baseline for subprocess spawning, and reusable [`src/bin/taut_shim.rs`](src/bin/taut_shim.rs) (`exec` structured command runner + `daemon` TCP-readiness wrapper). Verified 26/26 tests including [`tests/p2_2_taut_shim.rs`](tests/p2_2_taut_shim.rs).
+- [x] **P2.1 — Rootless cgroup v2 Resource Budgets & OOM→Andon**: Upgraded [`CgroupV2Controller`](src/freezer.rs) to migrate supervisor into `taut-supervisor/` ("no internal processes" rule), enable `+cpu +memory +pids`, apply `memory.max` (+ `memory.swap.max = 0`), `pids.max`, and `cpu.max` before attaching PIDs, expose `memory_current` in `STATUS`, and detect `memory.events` (`oom_kill`) → `OomKilled` + automatic Andon halt. Verified 24/24 tests including [`tests/p2_1_resource_budgets.rs`](tests/p2_1_resource_budgets.rs) + live Ubuntu OOM test.
 - [x] **ADR 0003 — Phase 2 Direction (Track A→B)**: Recorded [`0003-phase2-resource-budgets-and-shim-boundary.md`](docs/decisions/0003-phase2-resource-budgets-and-shim-boundary.md).
 - [x] **Spike 7 — Kanban WIP Limit on Canvas Roots**: Added `canvas:` header card (`max_pinned: N`), `--max-pinned <n>`, live `WIP <n|unlimited>` (`taut wip`), static + runtime root WIP enforcement (pulled dependencies belong to their root and do not consume WIP slots), `WipLimitHit` events, and `wip: cur/max` in `STATUS`. Verified 22/22 tests including [`tests/spike7_kanban_wip.rs`](tests/spike7_kanban_wip.rs).
 - [x] **Spike 6 — Andon Cord & External-Effect Gating**: Implemented `AndonState`, manual (`ANDON_PULL`), component-initiated (`TautClient::pull_andon`), and automatic (`andon_on_crash`, `andon_on_reject`) stop-the-line halts freezing all running nodes in place, pausing cooldown timers, gating new `PIN`/`PULL`/`TX_BEGIN`/`RELOAD` while keeping inspection/snapshot/rollback open, and resuming same PIDs on `ANDON_CLEAR`. Verified 20/20 tests including [`tests/spike6_andon_cord.rs`](tests/spike6_andon_cord.rs).

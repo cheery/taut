@@ -1,0 +1,25 @@
+# Taut P2.2 Demo Canvas — Unmodified Linux Tools via `taut_shim` + `taut call`
+#
+# Terminal 1 (on Ubuntu with real rootless cgroup.freeze + Landlock ABI 8):
+#   systemd-run --user --scope -p Delegate=yes -- \
+#     ./target/debug/taut daemon examples/shim.canvas \
+#     --sock /tmp/taut-shim.sock --log /tmp/taut-shim.log --snapshots /tmp/taut-shim-snaps
+#
+# Terminal 2 — Invoke an unmodified `/bin/sh` tool inside Landlock + TX rollback!
+#   ./target/debug/taut tx-begin sh-tool --sock /tmp/taut-shim.sock
+#   ./target/debug/taut call sh-tool "echo hello > note.txt && cat note.txt" --sock /tmp/taut-shim.sock
+#   # Attempt escaping Landlock (blocked by kernel EACCES!):
+#   ./target/debug/taut call sh-tool "echo hack > /tmp/should-fail.txt" --sock /tmp/taut-shim.sock
+#   # Roll back note.txt cleanly:
+#   ./target/debug/taut tx-rollback sh-tool --sock /tmp/taut-shim.sock
+#   ./target/debug/taut call sh-tool "ls -la" --sock /tmp/taut-shim.sock
+#   ./target/debug/taut shutdown --sock /tmp/taut-shim.sock
+
+node: sh-tool
+cmd: ./target/debug/taut_shim exec -- /bin/sh -c
+state_dir: /tmp/taut-shim-workspace
+pulls: none
+memory_max: 64M
+pids_max: 16
+cpu_max: 50%
+cooldown_ms: 2000
