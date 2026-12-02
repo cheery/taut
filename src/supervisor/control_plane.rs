@@ -1,7 +1,6 @@
 //! External control plane command dispatch and plain-text Canvas card formatters.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 
@@ -666,9 +665,8 @@ impl<C: ProcessController> Supervisor<C> {
             }
         } else if let Some(path) = cmd.strip_prefix("RELOAD ") {
             let path = path.trim();
-            match fs::read_to_string(path)
+            match Canvas::from_file(path)
                 .map_err(|e| e.to_string())
-                .and_then(|src| Canvas::parse(&src).map_err(|e| e.to_string()))
                 .and_then(|next| self.reload_canvas(next).map_err(|e| e.to_string()))
             {
                 Ok(sum) => format!(

@@ -12,17 +12,21 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — Phases 1–4 complete!)*
+*(Empty — ready to pull P5.2.)*
 
 ---
 
 ## Ready (Next Pull)
 
-*(Empty — awaiting Phase 5 direction or live daily-driver feedback.)*
+- [ ] **P5.2 — Safe Canvas Reload Preview, Plain-Language Capability Diff & One-Step Undo**: Add `taut reload --dry-run` / `taut diff` with plain-language permission/risk summaries (internet, host paths, pulls, sandbox weakening) plus supervisor previous-generation retention and `taut reload --undo` (`RELOAD_UNDO`).
+- [ ] **P5.3 — Single-File Portable Bundles (`taut bundle export` / `import`)**: Export/import content-addressed Taut bundles as plain verifiable `.tar` archives with full Merkle integrity verification.
+- [ ] **P5.4 — Calm Telemetry & Diagnostics Polish**: Surface per-node CPU time in `taut top` and `taut inspect`, and enrich `taut verify` failure diagnostics.
 
 ---
 
 ## Done (Verified)
+
+- [x] **P5.1 — Composable `.canvas` (`include:`), Smart `taut_shim` Resolution & `taut init`**: Added recursive [`Canvas::from_file`](src/canvas.rs) with relative & `~/` `include:` composition, include-cycle rejection, idempotent diamond includes, cross-file duplicate-node Poka-Yoke, and post-merge graph validation across CLI/`RELOAD`/`taut_mcp`; added sibling `taut_shim` resolution ([`resolve_sibling_binary`](src/canvas.rs)) plus beginner-friendly `exec:` shorthand; added `taut init [path] [--name <name>] [--force]` workspace scaffolder in [`src/main.rs`](src/main.rs); simplified [`examples/dev-workspace.canvas`](examples/dev-workspace.canvas) to showcase secure defaults with zero hardcoded build paths. Verified 60/60 tests including [`tests/p5_1_composable_canvas_and_init.rs`](tests/p5_1_composable_canvas_and_init.rs).
 
 - [x] **P4.5 — Port/Card Contracts & Stricter `seccomp` Profiles**: Added optional typed port contracts ([`PortType`](src/canvas.rs): `any`/`str`/`int`/`float`/`bool`/`json` on `in:`/`out:` ports) with static wire compatibility validation, runtime Reactor input/output contract validation recording `contract_error` faults in `FAULTS`, static `.rodata` **`seccomp: pure`** BPF profile ([`src/seccomp.rs`](src/seccomp.rs), blocking `fork`/`vfork`/`clone`/`clone3`/`execveat`, `socket`/`connect`/`bind`/`listen`/`accept`/`accept4`/`socketpair`, and FS mutation syscalls with `EPERM`, plus static Poka-Yoke rejection of `seccomp: pure` + `allow_tcp: true`), and `INSPECT`/`taut verify` surfacing (`landlock+seccomp-pure`). Verified 56/56 tests including [`tests/p4_5_contracts_and_pure_seccomp.rs`](tests/p4_5_contracts_and_pure_seccomp.rs).
 

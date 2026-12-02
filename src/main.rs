@@ -25,6 +25,7 @@ use taut::verify::{VerifyOptions, verify_canvas};
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
+        Some("init") => run_init_cmd(&args[2..]),
         Some("run") => {
             let canvas_path = require_arg(
                 &args,
@@ -422,6 +423,7 @@ fn run_simple_cmd(flag_args: &[String], cmd: &str) -> io::Result<()> {
 fn print_usage() {
     eprintln!("Taut — Rootless Pull-Based Canvas Supervisor");
     eprintln!("Usage:");
+    eprintln!("  taut init [path] [--name <name>] [--force]");
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut verify <canvas_file> [--node <name>] [--timeout-ms <ms>] [--cgroup-root <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>]");
@@ -435,6 +437,151 @@ fn print_usage() {
     eprintln!("  taut service render|install <canvas_file> [--name <unit>] [--unit-dir <dir>] [--state-dir <dir>] [--sock <path>] [--enable]");
     eprintln!("  taut service uninstall [--name <unit>] [--unit-dir <dir>]");
     eprintln!("  taut replay <journal_file> --canvas <file> --from <seq> [--snapshots <dir>] [--call <node> <card> | --react <spec>] [--apply]");
+}
+
+fn run_init_cmd(args: &[String]) -> io::Result<()> {
+    let force = args.iter().any(|a| a == "--force");
+    let explicit_name = parse_flag(args, "--name").map(str::to_string);
+
+    let mut target_arg: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--name" {
+            i += 2;
+            continue;
+        }
+        if a == "--force" {
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown flag '{a}' (usage: taut init [path] [--name <name>] [--force])"),
+            ));
+        }
+        if target_arg.is_none() {
+            target_arg = Some(a);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage: taut init [path] [--name <name>] [--force]",
+            ));
+        }
+        i += 1;
+    }
+
+    let raw_target = match target_arg {
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() || p.ends_with('/') {
+                pb.join("workspace.canvas")
+            } else {
+                pb
+            }
+        }
+        None => PathBuf::from("workspace.canvas"),
+    };
+
+    if raw_target.exists() && !force {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "refusing to overwrite existing '{}' (pass --force to overwrite)",
+                raw_target.display()
+            ),
+        ));
+    }
+
+    if let Some(parent) = raw_target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let base_dir = raw_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let state_root = base_dir.join("state");
+
+    let canvas_name = explicit_name.unwrap_or_else(|| {
+        raw_target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_string()
+    });
+
+    let has_python = PathBuf::from("/usr/bin/python3").is_file();
+    let mut node_names = vec!["shell", "notes"];
+    let mut content = format!(
+        "\
+# {canvas_name} — Taut Workspace Canvas
+#
+# Safe defaults are active automatically for every tool below:
+#   - Offline (no internet access unless you add `allow_tcp: true`)
+#   - Isolated (can only write inside its own `state_dir`)
+#   - On-demand (freezes and stops automatically when idle)
+#
+# Tip: split shared toolkits into separate files with `include: path/to/kit.canvas`.
+
+canvas: {canvas_name}
+max_pinned: 2
+
+node: shell
+exec: /bin/sh -c
+state_dir: {shell_state}
+memory_max: 256M
+pids_max: 32
+cooldown_ms: 5000
+verify_card: echo shell-ok
+verify_expect: shell-ok
+
+node: notes
+exec: /bin/sh -c
+state_dir: {notes_state}
+memory_max: 64M
+pids_max: 16
+cooldown_ms: 3000
+verify_card: echo hello > note.txt && cat note.txt
+verify_expect: hello
+",
+        shell_state = state_root.join("shell").display(),
+        notes_state = state_root.join("notes").display(),
+    );
+
+    if has_python {
+        node_names.push("python");
+        content.push_str(&format!(
+            "\nnode: python\nexec: /usr/bin/python3 -c\nstate_dir: {}\nmemory_max: 256M\npids_max: 16\ncooldown_ms: 3000\nverify_card: print(2 + 2)\nverify_expect: 4\n",
+            state_root.join("python").display()
+        ));
+    }
+
+    fs::write(&raw_target, &content)?;
+    // Poka-Yoke: validate the freshly written Canvas immediately.
+    let _ = Canvas::from_file(&raw_target)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let display_path = raw_target.display();
+    println!("created: {display_path}");
+    println!("canvas: {canvas_name}");
+    println!("nodes: {}", node_names.join(", "));
+    println!("defaults: offline, isolated folders, zero host writes");
+    println!();
+    println!("Next steps:");
+    println!("  1. Test safely (zero changes to your machine):");
+    println!("     taut verify {display_path}");
+    println!("  2. Run in the background as your user service:");
+    println!("     taut service install {display_path} --enable");
+    println!("  3. Watch live status or run a tool:");
+    println!("     taut top");
+    println!("     taut call notes \"echo hello > note.txt && cat note.txt\"");
+    Ok(())
 }
 
 fn run_pack_cmd(args: &[String]) -> io::Result<()> {
@@ -663,8 +810,7 @@ fn parse_flag_pair<'a>(args: &'a [String], flag: &str) -> io::Result<Option<(&'a
 }
 
 fn load_canvas(path: &str) -> io::Result<Canvas> {
-    let src = fs::read_to_string(path)?;
-    Canvas::parse(&src).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    Canvas::from_file(path).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn detect_writable_cgroup_root() -> Option<PathBuf> {

@@ -18,10 +18,6 @@ fn taut_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_taut"))
 }
 
-fn taut_shim_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_taut_shim"))
-}
-
 fn unique_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "taut-p4-2-{label}-{}-{}",
@@ -42,14 +38,13 @@ fn systemd_service_cli_mcp_config_and_dev_workspace_canvas_verify() {
     let state_dir = root.join("taut-state");
     let canvas_copy = root.join("dev-workspace.canvas");
 
-    // Load the real repository `examples/dev-workspace.canvas`, pointing `./target/debug/taut_shim`
-    // at Cargo's built `taut_shim` binary path so the test works in any target profile/dir.
+    // Run directly against the unmodified repository `examples/dev-workspace.canvas` —
+    // `exec:` auto-resolves the sibling `taut_shim` binary in any Cargo profile.
     let repo_canvas = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("examples")
         .join("dev-workspace.canvas");
     let raw = fs::read_to_string(&repo_canvas).expect("read examples/dev-workspace.canvas");
-    let patched = raw.replace("./target/debug/taut_shim", &taut_shim_bin().display().to_string());
-    fs::write(&canvas_copy, patched).expect("write temp dev-workspace.canvas");
+    fs::write(&canvas_copy, raw).expect("write temp dev-workspace.canvas");
 
     // 1. `taut verify` passes all 3 daily-driver nodes under Landlock + seccomp with zero residue!
     let v_out = Command::new(taut_bin())

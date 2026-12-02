@@ -2,11 +2,12 @@
 
 Run Taut continuously on standard Linux with real delegated **cgroup v2** (`cpu`, `memory`, `pids`, `cgroup.freeze`), **Landlock ABI 8**, **seccomp-bpf**, **session resume**, and **AI MCP integration** — with zero root privileges.
 
-## 1. Build & Verify (Zero Host Residue)
+## 1. Build, Initialize & Verify (Zero Host Residue)
 
 ```bash
 cargo build --release
-./target/release/taut verify examples/dev-workspace.canvas
+./target/release/taut init workspace.canvas       # or use examples/dev-workspace.canvas directly
+./target/release/taut verify workspace.canvas
 ```
 
 `taut verify` tests every node inside a disposable sandbox (`state_dir` redirected, host `rw_path` stripped, Landlock + `seccomp-bpf` enforced) and reports `host_residue: none`.

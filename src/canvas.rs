@@ -19,7 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::bundle;
@@ -266,6 +267,8 @@ pub struct Canvas {
     pub max_pinned: Option<usize>,
     /// Directed Reactor port-to-port dataflow wires (`from.port -> to.port [after N]`).
     pub wires: Vec<Wire>,
+    /// Canonical paths of `.canvas` files pulled in via `include:` directives.
+    pub included_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,38 +418,184 @@ impl Canvas {
         Ok(levels)
     }
 
-    /// Parse and statically validate a declarative Canvas file consisting of blank-line-separated cards.
+    /// Parse and statically validate a declarative Canvas string consisting of blank-line-separated cards.
+    ///
+    /// Note: Canvases containing `include:` directives must be loaded via [`Canvas::from_file`].
     pub fn parse(input: &str) -> Result<Self, ParseError> {
+        let parsed = parse_single_file(input, None)?;
+        if !parsed.includes.is_empty() {
+            return Err(ParseError {
+                message: "canvas 'include:' requires loading from a file path (use Canvas::from_file)"
+                    .to_string(),
+            });
+        }
         let mut canvas = Self::new();
-        let mut current_lines: Vec<&str> = Vec::new();
-
-        for raw_line in input.lines() {
-            let line = raw_line.trim();
-            if line.starts_with('#') {
-                continue;
-            }
-            if line.is_empty() {
-                if !current_lines.is_empty() {
-                    apply_card(&mut canvas, &current_lines)?;
-                    current_lines.clear();
-                }
-            } else {
-                current_lines.push(line);
-            }
+        if parsed.explicit_max_pinned {
+            canvas.max_pinned = parsed.max_pinned;
         }
-
-        if !current_lines.is_empty() {
-            apply_card(&mut canvas, &current_lines)?;
+        canvas.wires = parsed.wires;
+        for spec in parsed.nodes {
+            if canvas.nodes.contains_key(&spec.name) {
+                return Err(ParseError {
+                    message: format!("duplicate node '{}'", spec.name),
+                });
+            }
+            canvas.nodes.insert(spec.name.clone(), spec);
         }
+        canvas.validate()?;
+        Ok(canvas)
+    }
 
+    /// Load, compose (`include:`), and statically validate a declarative `.canvas` file from disk.
+    ///
+    /// Relative `include:` paths resolve relative to the directory of the file containing the directive
+    /// (with `~/` expanded via `$HOME`). Include cycles are rejected statically, diamond includes are
+    /// loaded once idempotently, and duplicate node names across distinct files are rejected.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ParseError> {
+        let mut canvas = Self::new();
+        let mut active_stack = Vec::new();
+        let mut visited = BTreeSet::new();
+        parse_file_recursive(path.as_ref(), true, &mut active_stack, &mut visited, &mut canvas)?;
         canvas.validate()?;
         Ok(canvas)
     }
 }
 
-fn apply_card(canvas: &mut Canvas, lines: &[&str]) -> Result<(), ParseError> {
+struct ParsedCanvasFile {
+    max_pinned: Option<usize>,
+    explicit_max_pinned: bool,
+    includes: Vec<String>,
+    wires: Vec<Wire>,
+    nodes: Vec<NodeSpec>,
+}
+
+fn parse_file_recursive(
+    path: &Path,
+    is_root: bool,
+    active_stack: &mut Vec<PathBuf>,
+    visited: &mut BTreeSet<PathBuf>,
+    canvas: &mut Canvas,
+) -> Result<(), ParseError> {
+    let canonical = fs::canonicalize(path).map_err(|e| ParseError {
+        message: format!("failed to open canvas '{}': {e}", path.display()),
+    })?;
+    if let Some(pos) = active_stack.iter().position(|p| p == &canonical) {
+        let mut chain: Vec<String> = active_stack[pos..]
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        chain.push(canonical.display().to_string());
+        return Err(ParseError {
+            message: format!("canvas include cycle detected: {}", chain.join(" -> ")),
+        });
+    }
+    if visited.contains(&canonical) {
+        return Ok(());
+    }
+
+    let src = fs::read_to_string(&canonical).map_err(|e| ParseError {
+        message: format!("failed to read canvas '{}': {e}", canonical.display()),
+    })?;
+    let base_dir = canonical.parent().unwrap_or_else(|| Path::new("."));
+
+    active_stack.push(canonical.clone());
+    let parsed = parse_single_file(&src, Some(&canonical))?;
+
+    // Resolve included kits first so root `max_pinned` overrides inherited defaults cleanly.
+    for inc_raw in &parsed.includes {
+        let inc_path = resolve_include_path(inc_raw, base_dir)?;
+        parse_file_recursive(&inc_path, false, active_stack, visited, canvas)?;
+    }
+
+    if parsed.explicit_max_pinned && (is_root || canvas.max_pinned.is_none()) {
+        canvas.max_pinned = parsed.max_pinned;
+    }
+    canvas.wires.extend(parsed.wires);
+    for spec in parsed.nodes {
+        if canvas.nodes.contains_key(&spec.name) {
+            active_stack.pop();
+            return Err(ParseError {
+                message: format!(
+                    "duplicate node '{}' (conflict in '{}')",
+                    spec.name,
+                    canonical.display()
+                ),
+            });
+        }
+        canvas.nodes.insert(spec.name.clone(), spec);
+    }
+
+    active_stack.pop();
+    visited.insert(canonical.clone());
+    if !is_root {
+        canvas.included_files.push(canonical);
+    }
+    Ok(())
+}
+
+fn resolve_include_path(raw: &str, base_dir: &Path) -> Result<PathBuf, ParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ParseError {
+            message: "empty 'include' field".to_string(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").ok_or_else(|| ParseError {
+            message: format!("cannot expand '~/' in include '{trimmed}': HOME is not set"),
+        })?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(base_dir.join(p))
+    }
+}
+
+fn parse_single_file(input: &str, source_file: Option<&Path>) -> Result<ParsedCanvasFile, ParseError> {
+    let mut out = ParsedCanvasFile {
+        max_pinned: None,
+        explicit_max_pinned: false,
+        includes: Vec::new(),
+        wires: Vec::new(),
+        nodes: Vec::new(),
+    };
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if line.is_empty() {
+            if !current_lines.is_empty() {
+                apply_card(&mut out, &current_lines, source_file)?;
+                current_lines.clear();
+            }
+        } else {
+            current_lines.push(line);
+        }
+    }
+
+    if !current_lines.is_empty() {
+        apply_card(&mut out, &current_lines, source_file)?;
+    }
+
+    Ok(out)
+}
+
+fn apply_card(
+    out: &mut ParsedCanvasFile,
+    lines: &[&str],
+    source_file: Option<&Path>,
+) -> Result<(), ParseError> {
     let is_canvas_card = lines.iter().any(|l| {
-        l.starts_with("canvas:") || l.starts_with("max_pinned:") || l.starts_with("wire:")
+        l.starts_with("canvas:")
+            || l.starts_with("max_pinned:")
+            || l.starts_with("wire:")
+            || l.starts_with("include:")
     }) && !lines.iter().any(|l| l.starts_with("node:"));
 
     if is_canvas_card {
@@ -459,16 +608,26 @@ fn apply_card(canvas: &mut Canvas, lines: &[&str]) -> Result<(), ParseError> {
                 "max_pinned" => {
                     let v = val.trim();
                     if v == "unlimited" {
-                        canvas.max_pinned = None;
+                        out.max_pinned = None;
                     } else {
                         let n: usize = v.parse().map_err(|_| ParseError {
                             message: format!("invalid integer for max_pinned: '{v}'"),
                         })?;
-                        canvas.max_pinned = Some(n);
+                        out.max_pinned = Some(n);
                     }
+                    out.explicit_max_pinned = true;
+                }
+                "include" => {
+                    let v = val.trim();
+                    if v.is_empty() {
+                        return Err(ParseError {
+                            message: "empty 'include' field".to_string(),
+                        });
+                    }
+                    out.includes.push(v.to_string());
                 }
                 "wire" => {
-                    canvas.wires.push(parse_wire(val.trim())?);
+                    out.wires.push(parse_wire(val.trim())?);
                 }
                 other => {
                     return Err(ParseError {
@@ -480,14 +639,50 @@ fn apply_card(canvas: &mut Canvas, lines: &[&str]) -> Result<(), ParseError> {
         return Ok(());
     }
 
-    let spec = parse_card(lines)?;
-    if canvas.nodes.contains_key(&spec.name) {
+    let spec = parse_card(lines, source_file)?;
+    if out.nodes.iter().any(|n| n.name == spec.name) {
         return Err(ParseError {
             message: format!("duplicate node '{}'", spec.name),
         });
     }
-    canvas.nodes.insert(spec.name.clone(), spec);
+    out.nodes.push(spec);
     Ok(())
+}
+
+/// Resolve a sibling Taut helper binary (such as `taut_shim`) next to the current executable,
+/// falling back to `PATH`. Supports `cargo test` (`target/<profile>/deps/`) automatically.
+pub fn resolve_sibling_binary(name: &str) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(fs::canonicalize(&direct).unwrap_or(direct));
+        }
+        if dir.file_name().and_then(|s| s.to_str()) == Some("deps")
+            && let Some(parent) = dir.parent()
+        {
+            let up = parent.join(name);
+            if up.is_file() {
+                return Some(fs::canonicalize(&up).unwrap_or(up));
+            }
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_taut_shim_program() -> String {
+    resolve_sibling_binary("taut_shim")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "taut_shim".to_string())
 }
 
 fn dfs_reactor_level(
@@ -599,9 +794,11 @@ fn dfs_level(
     Ok(my_level)
 }
 
-fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
+fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, ParseError> {
     let mut name: Option<String> = None;
     let mut program: Option<String> = None;
+    let mut has_cmd = false;
+    let mut has_exec = false;
     let mut args: Vec<String> = Vec::new();
     let mut explicit_args = false;
     let mut env: Vec<(String, String)> = Vec::new();
@@ -644,12 +841,32 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
             }
             "cmd" => {
                 let mut parts = split_cmd_args(val)?.into_iter();
-                let prog = parts.next().ok_or_else(|| ParseError {
+                let mut prog = parts.next().ok_or_else(|| ParseError {
                     message: "empty 'cmd' field".to_string(),
                 })?;
+                if prog == "taut_shim" {
+                    prog = resolve_taut_shim_program();
+                }
                 program = Some(prog);
                 args = parts.collect();
                 explicit_args = true;
+                has_cmd = true;
+            }
+            "exec" => {
+                let parts = split_cmd_args(val)?;
+                if parts.is_empty() {
+                    return Err(ParseError {
+                        message: "empty 'exec' field".to_string(),
+                    });
+                }
+                program = Some(resolve_taut_shim_program());
+                let mut shim_args = Vec::with_capacity(parts.len() + 2);
+                shim_args.push("exec".to_string());
+                shim_args.push("--".to_string());
+                shim_args.extend(parts);
+                args = shim_args;
+                explicit_args = true;
+                has_exec = true;
             }
             "args" => {
                 args = split_cmd_args(val)?;
@@ -842,17 +1059,34 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
         message: "card missing required 'node' field".to_string(),
     })?;
 
+    if has_cmd && has_exec {
+        return Err(ParseError {
+            message: format!("node '{name}' cannot specify both 'cmd' and 'exec'"),
+        });
+    }
+
     let mut bundle_dir: Option<PathBuf> = None;
     let mut bundle_sha256: Option<String> = None;
 
     if let Some(ref bspec) = bundle_spec {
-        if program.is_some() {
+        if has_cmd || has_exec || program.is_some() {
             return Err(ParseError {
-                message: format!("node '{name}' cannot specify both 'cmd' and 'bundle'"),
+                message: format!(
+                    "node '{name}' cannot combine 'bundle' with 'cmd' or 'exec'"
+                ),
             });
         }
+        let resolved_spec: String = if !bspec.starts_with("sha256:")
+            && !Path::new(bspec).is_absolute()
+            && let Some(src_dir) = source_file.and_then(|p| p.parent())
+            && src_dir.join(bspec).is_dir()
+        {
+            src_dir.join(bspec).to_string_lossy().into_owned()
+        } else {
+            bspec.clone()
+        };
         let (dir, expected_sha) =
-            bundle::resolve_bundle_ref(bspec, None).map_err(|e| ParseError {
+            bundle::resolve_bundle_ref(&resolved_spec, None).map_err(|e| ParseError {
                 message: format!("node '{name}' bundle error: {e}"),
             })?;
         let manifest = bundle::load_bundle_manifest(&dir).map_err(|e| ParseError {
@@ -908,7 +1142,7 @@ fn parse_card(lines: &[&str]) -> Result<NodeSpec, ParseError> {
     }
 
     let program = program.ok_or_else(|| ParseError {
-        message: format!("node '{name}' missing required 'cmd' or 'bundle' field"),
+        message: format!("node '{name}' missing required 'cmd', 'exec', or 'bundle' field"),
     })?;
     if verify_expect.is_some() && verify_card.is_none() {
         return Err(ParseError {
@@ -1300,5 +1534,89 @@ wire: b.o -> a.i
 "#;
         let err = Canvas::parse(cyclic).unwrap_err();
         assert!(err.message.contains("zero-delay reactor causality cycle"), "{err}");
+    }
+
+    #[test]
+    fn parses_exec_shorthand_and_rejects_ambiguous_entry() {
+        let src = r#"
+node: shell
+exec: /bin/sh -c
+"#;
+        let canvas = Canvas::parse(src).expect("parse exec shorthand");
+        let n = &canvas.nodes["shell"];
+        assert!(
+            n.program == "taut_shim" || n.program.ends_with("/taut_shim"),
+            "unexpected program: {}",
+            n.program
+        );
+        assert_eq!(n.args, vec!["exec", "--", "/bin/sh", "-c"]);
+
+        let both = "node: bad\ncmd: /bin/true\nexec: /bin/sh -c\n";
+        let err = Canvas::parse(both).unwrap_err();
+        assert!(err.message.contains("both 'cmd' and 'exec'"), "{err}");
+    }
+
+    #[test]
+    fn composes_includes_handles_diamonds_and_rejects_cycles_and_dupes() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("taut-canvas-inc-{}-{nonce}", std::process::id()));
+        let kits = root.join("kits");
+        fs::create_dir_all(&kits).expect("mkdir kits");
+
+        // Common kit included by both a.canvas and b.canvas (diamond include).
+        fs::write(
+            kits.join("common.canvas"),
+            "canvas: common\nmax_pinned: 5\n\nnode: base\ncmd: /bin/true\nout: val:int\n",
+        )
+        .unwrap();
+        fs::write(
+            kits.join("a.canvas"),
+            "include: common.canvas\n\nnode: worker_a\ncmd: /bin/true\npulls: base\nin: x:int\n",
+        )
+        .unwrap();
+        fs::write(
+            kits.join("b.canvas"),
+            "include: common.canvas\n\nnode: worker_b\ncmd: /bin/true\npulls: base\n",
+        )
+        .unwrap();
+        let main_path = root.join("main.canvas");
+        fs::write(
+            &main_path,
+            "canvas: main\nmax_pinned: 2\ninclude: kits/a.canvas\ninclude: kits/b.canvas\nwire: base.val -> worker_a.x\n",
+        )
+        .unwrap();
+
+        let composed = Canvas::from_file(&main_path).expect("compose diamond includes");
+        assert_eq!(composed.max_pinned, Some(2));
+        assert_eq!(composed.nodes.len(), 3);
+        assert!(composed.nodes.contains_key("base"));
+        assert!(composed.nodes.contains_key("worker_a"));
+        assert!(composed.nodes.contains_key("worker_b"));
+        assert_eq!(composed.included_files.len(), 3);
+        assert_eq!(composed.wires.len(), 1);
+
+        // `Canvas::parse` rejects `include:` with a clear message.
+        let parse_err = Canvas::parse("include: kits/a.canvas\n").unwrap_err();
+        assert!(parse_err.message.contains("Canvas::from_file"), "{parse_err}");
+
+        // Include cycle detection (`cyc_a -> cyc_b -> cyc_a`).
+        fs::write(root.join("cyc_a.canvas"), "include: cyc_b.canvas\n").unwrap();
+        fs::write(root.join("cyc_b.canvas"), "include: cyc_a.canvas\n").unwrap();
+        let cyc_err = Canvas::from_file(root.join("cyc_a.canvas")).unwrap_err();
+        assert!(cyc_err.message.contains("include cycle"), "{cyc_err}");
+
+        // Duplicate node across distinct files rejected.
+        fs::write(
+            root.join("dup.canvas"),
+            "include: kits/common.canvas\n\nnode: base\ncmd: /bin/true\n",
+        )
+        .unwrap();
+        let dup_err = Canvas::from_file(root.join("dup.canvas")).unwrap_err();
+        assert!(dup_err.message.contains("duplicate node 'base'"), "{dup_err}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

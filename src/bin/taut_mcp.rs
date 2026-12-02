@@ -310,11 +310,7 @@ fn run_transactional_step(
 }
 
 fn run_verify_tool(canvas_path: &str, node_filter: Option<String>) -> (String, bool) {
-    let src = match std::fs::read_to_string(canvas_path) {
-        Ok(s) => s,
-        Err(e) => return (format!("ERR failed to read '{canvas_path}': {e}"), true),
-    };
-    let canvas = match Canvas::parse(&src) {
+    let canvas = match Canvas::from_file(canvas_path) {
         Ok(c) => c,
         Err(e) => return (format!("ERR {e}"), true),
     };
@@ -380,11 +376,7 @@ fn run_replay_tool(args: Option<&JsonValue>) -> (String, bool) {
         ReplayAction::Auto
     };
 
-    let src = match std::fs::read_to_string(canvas_path) {
-        Ok(s) => s,
-        Err(e) => return (format!("ERR failed to read '{canvas_path}': {e}"), true),
-    };
-    let canvas = match Canvas::parse(&src) {
+    let canvas = match Canvas::from_file(canvas_path) {
         Ok(c) => c,
         Err(e) => return (format!("ERR {e}"), true),
     };
