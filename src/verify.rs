@@ -480,6 +480,12 @@ fn diagnose_verify_hint(
         faults.join("\n"),
         stderr_tail.join("\n")
     );
+    if combined.contains("cgroup") {
+        return Some(
+            "cgroup v2 error — run via `systemd-run --user --scope -p Delegate=yes -- taut ...` or install as a `systemd --user` service"
+                .to_string(),
+        );
+    }
     if combined.contains("pull_rejected") || combined.contains("pull denied") {
         return Some(
             "capability pull denied — declare the target node in 'pulls:' (default is pulls: none)"

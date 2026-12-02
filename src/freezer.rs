@@ -111,24 +111,43 @@ impl CgroupV2Controller {
         &self.enabled_controllers
     }
 
+    pub fn has_controller(&self, name: &str) -> bool {
+        self.enabled_controllers.iter().any(|c| c == name)
+    }
+
     fn node_dir(&self, node: &str) -> PathBuf {
         self.root.join(format!("taut-{node}"))
     }
 
     fn write_control(&self, node: &str, file: &str, value: &str) -> io::Result<()> {
         let path = self.node_dir(node).join(file);
-        fs::write(path, value)
+        fs::write(&path, value).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cgroup v2 write '{}': {e}", path.display()),
+            )
+        })
     }
 }
 
 impl ProcessController for CgroupV2Controller {
     fn attach(&mut self, node: &str, pid: u32, limits: &ResourceLimits) -> io::Result<()> {
         let dir = self.node_dir(node);
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cgroup v2 mkdir '{}': {e}", dir.display()),
+            )
+        })?;
 
-        // Apply resource budgets BEFORE attaching the process (Poka-Yoke).
-        if let Some(mem_bytes) = limits.memory_max {
-            fs::write(dir.join("memory.max"), format!("{mem_bytes}\n"))?;
+        // Apply resource budgets BEFORE attaching the process when their controllers are delegated.
+        // In non-delegated user scopes (e.g. terminal scopes with `controllers=[]`), attempting
+        // `fs::write` on nonexistent cgroupfs files like `memory.max` fails with `EACCES`; skip
+        // undelegated controllers while still attaching `cgroup.procs` for real `cgroup.freeze`.
+        if let Some(mem_bytes) = limits.memory_max
+            && self.has_controller("memory")
+        {
+            self.write_control(node, "memory.max", &format!("{mem_bytes}\n"))?;
             // Also cap swap to 0 if memory.swap.max exists so memory_max triggers real OOM
             // instead of silently thrashing swap.
             let swap_path = dir.join("memory.swap.max");
@@ -136,14 +155,18 @@ impl ProcessController for CgroupV2Controller {
                 let _ = fs::write(swap_path, "0\n");
             }
         }
-        if let Some(pids) = limits.pids_max {
-            fs::write(dir.join("pids.max"), format!("{pids}\n"))?;
+        if let Some(pids) = limits.pids_max
+            && self.has_controller("pids")
+        {
+            self.write_control(node, "pids.max", &format!("{pids}\n"))?;
         }
-        if let Some((quota, period)) = limits.cpu_max {
-            fs::write(dir.join("cpu.max"), format!("{quota} {period}\n"))?;
+        if let Some((quota, period)) = limits.cpu_max
+            && self.has_controller("cpu")
+        {
+            self.write_control(node, "cpu.max", &format!("{quota} {period}\n"))?;
         }
 
-        fs::write(dir.join("cgroup.procs"), format!("{pid}\n"))
+        self.write_control(node, "cgroup.procs", &format!("{pid}\n"))
     }
 
     fn freeze(&mut self, node: &str, _pid: u32) -> io::Result<()> {
@@ -297,17 +320,80 @@ fn ignore_esrch(res: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Inspect a candidate cgroup directory to check if it allows creating child cgroups.
+/// Inspect a candidate cgroup directory to check if it allows creating child cgroups
+/// and writing core cgroup v2 controls (`cgroup.procs` / `cgroup.freeze` when present).
 pub fn probe_cgroup_root(root: &Path) -> io::Result<()> {
     let probe_dir = root.join(format!("taut-probe-{}", std::process::id()));
     fs::create_dir(&probe_dir)?;
-    fs::remove_dir(&probe_dir)?;
-    Ok(())
+    let check: io::Result<()> = (|| {
+        // On real kernel cgroupfs, moving a process into a child cgroup requires write access
+        // to both the parent and child `cgroup.procs`, and freezing requires `cgroup.freeze`.
+        // Mock temp directories in unit tests do not pre-create these kernel files.
+        for path in [
+            root.join("cgroup.procs"),
+            probe_dir.join("cgroup.procs"),
+            probe_dir.join("cgroup.freeze"),
+        ] {
+            if path.exists() {
+                fs::OpenOptions::new().write(true).open(&path)?;
+            }
+        }
+        Ok(())
+    })();
+    let rm = fs::remove_dir(&probe_dir);
+    check?;
+    rm
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cgroup_v2_skips_undelegated_controllers_when_empty() {
+        let tmp = std::env::temp_dir().join(format!(
+            "taut-cg-empty-controllers-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // Simulate a non-delegated user terminal scope (e.g., ptyxis-spawn-*.scope)
+        // where mkdir works and cgroup.freeze works, but `cgroup.controllers` is empty.
+        fs::write(tmp.join("cgroup.controllers"), "\n").unwrap();
+
+        let mut cg = CgroupV2Controller::new(&tmp).unwrap();
+        assert!(cg.enabled_controllers().is_empty());
+        assert!(!cg.has_controller("memory"));
+        assert!(!cg.has_controller("pids"));
+        assert!(!cg.has_controller("cpu"));
+
+        let limits = ResourceLimits {
+            memory_max: Some(64 * 1024 * 1024),
+            pids_max: Some(32),
+            cpu_max: Some((50_000, 100_000)),
+        };
+        cg.attach("notes", 54321, &limits).unwrap();
+
+        let node_dir = tmp.join("taut-notes");
+        assert_eq!(
+            fs::read_to_string(node_dir.join("cgroup.procs")).unwrap(),
+            "54321\n"
+        );
+        assert!(
+            !node_dir.join("memory.max").exists(),
+            "memory.max must not be written when memory controller is not delegated"
+        );
+        assert!(
+            !node_dir.join("pids.max").exists(),
+            "pids.max must not be written when pids controller is not delegated"
+        );
+        assert!(
+            !node_dir.join("cpu.max").exists(),
+            "cpu.max must not be written when cpu controller is not delegated"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn cgroup_v2_migrates_supervisor_enables_controllers_and_applies_limits() {

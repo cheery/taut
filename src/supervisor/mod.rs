@@ -1557,7 +1557,18 @@ impl<C: ProcessController> Supervisor<C> {
         let pidfd = linux::pidfd_open(pid)?;
         let name = self.nodes[idx].spec.name.clone();
         let limits = self.nodes[idx].spec.limits;
-        self.controller.attach(&name, pid, &limits)?;
+        if let Err(e) = self.controller.attach(&name, pid, &limits) {
+            let _ = linux::send_signal(-(pid as i32), linux::SIGKILL);
+            let mut pfd = [linux::PollFd {
+                fd: pidfd.as_raw_fd(),
+                events: linux::POLLIN,
+                revents: 0,
+            }];
+            let _ = linux::poll_fds(&mut pfd, 200);
+            let _ = linux::try_reap(pid);
+            let _ = self.controller.cleanup(&name);
+            return Err(e);
+        }
 
         self.nodes[idx].ctrl_fd = Some(sup_ctrl);
         self.nodes[idx].pidfd = Some(pidfd);

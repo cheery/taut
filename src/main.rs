@@ -1296,11 +1296,18 @@ where
 {
     if let Some(cg_root) = cgroup_arg.or_else(detect_writable_cgroup_root) {
         let controller = CgroupV2Controller::new(&cg_root)?;
-        eprintln!(
-            "[taut] freezer backend: cgroup-v2 ({}, controllers={:?})",
-            cg_root.display(),
-            controller.enabled_controllers()
-        );
+        if controller.enabled_controllers().is_empty() {
+            eprintln!(
+                "[taut] freezer backend: cgroup-v2 ({}, controllers=[] — freeze active; use systemd Delegate=yes for memory/pids/cpu budgets)",
+                cg_root.display(),
+            );
+        } else {
+            eprintln!(
+                "[taut] freezer backend: cgroup-v2 ({}, controllers={:?})",
+                cg_root.display(),
+                controller.enabled_controllers()
+            );
+        }
         f(BoxController::Cgroup(controller))
     } else {
         eprintln!(
