@@ -49,5 +49,6 @@ Every file in this repository exists for a single purpose (no slack, no duplicat
 - [`KAIZEN.md`](KAIZEN.md) — Cross-session learning log (verified facts, dead ends, standard updates).
 - [`docs/principles.md`](docs/principles.md) — Founding product principles, honest current status, and quality goals.
 - [`docs/daily-driver.md`](docs/daily-driver.md) — Setup guide for running Taut daily via `systemd --user` (`Delegate=yes`) and `taut_mcp`.
+- [`docs/control-protocol.md`](docs/control-protocol.md) — Stable `AF_UNIX` `SOCK_SEQPACKET` control plane protocol for external UIs and tooling.
 - [`docs/decisions/`](docs/decisions/README.md) — Architecture Decision Records (ADRs), created only when a real decision is settled.
 - [`docs/origin.md`](docs/origin.md) — Preserved founding note (Finnish).
