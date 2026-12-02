@@ -27,6 +27,29 @@ use crate::sha256::{resolve_executable, sha256_bytes, sha256_file};
 
 pub const TAUT_STORE_ENV: &str = "TAUT_STORE";
 pub const TAUT_BUNDLE_DIR_ENV: &str = "TAUT_BUNDLE_DIR";
+pub const DEFAULT_MAX_TAR_ENTRIES: usize = 1024;
+pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportLimits {
+    /// Maximum total tar headers (files + directories) accepted in one archive.
+    pub max_entries: usize,
+    /// Maximum size of `manifest.card` in bytes (prevents RAM spikes before parsing).
+    pub max_manifest_bytes: u64,
+    /// Maximum cumulative extracted payload bytes across the entire archive.
+    pub max_total_bytes: u64,
+}
+
+impl Default for ImportLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_TAR_ENTRIES,
+            max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
+            max_total_bytes: DEFAULT_MAX_BUNDLE_BYTES,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleManifest {
@@ -659,19 +682,37 @@ impl Drop for StagingCleanupGuard {
     }
 }
 
-/// Import a single-file POSIX `ustar` `.tar` bundle into `store_dir`.
-///
-/// Enforces strict Poka-Yoke safety:
-/// - Rejects corrupted tar checksums, symlinks/hardlinks/special files, path traversal (`..`),
-///   duplicate archive entries, unexpected files outside `manifest.card`/`bin/`/`lib/`/`share/`,
-///   and unlisted smuggled files.
-/// - Verifies every file SHA-256 and the Merkle root `bundle_sha256` (plus optional
-///   `expected_bundle_sha256`) inside an isolated staging directory before atomically committing
-///   into `<store_dir>/sha256-<merkle>/`.
+/// Import a single-file POSIX `ustar` `.tar` bundle into `store_dir` using default tar-bomb limits.
 pub fn import_bundle_tar(
     archive_path: &Path,
     store_dir: &Path,
     expected_bundle_sha256: Option<&str>,
+) -> io::Result<PackedBundle> {
+    import_bundle_tar_with_limits(
+        archive_path,
+        store_dir,
+        expected_bundle_sha256,
+        ImportLimits::default(),
+    )
+}
+
+/// Import a single-file POSIX `ustar` `.tar` bundle into `store_dir` with explicit resource limits.
+///
+/// Enforces strict Poka-Yoke & anti-tar-bomb safety:
+/// - Rejects non-regular archive inputs, corrupted tar checksums, symlinks/hardlinks/special
+///   files, path traversal (`..`), duplicate archive entries, unexpected files outside
+///   `manifest.card`/`bin/`/`lib/`/`share/`, and unlisted smuggled files.
+/// - Rejects tar bombs upfront: enforces `max_entries` (inode/header flood), `max_manifest_bytes`
+///   (RAM spike), `max_total_bytes` (disk flood), non-zero directory sizes, and O(1) rejection of
+///   any entry whose declared `size` exceeds remaining bytes in the archive file.
+/// - Verifies every file SHA-256 and the Merkle root `bundle_sha256` (plus optional
+///   `expected_bundle_sha256`) inside an isolated staging directory before atomically committing
+///   into `<store_dir>/sha256-<merkle>/`.
+pub fn import_bundle_tar_with_limits(
+    archive_path: &Path,
+    store_dir: &Path,
+    expected_bundle_sha256: Option<&str>,
+    limits: ImportLimits,
 ) -> io::Result<PackedBundle> {
     let expected_norm = match expected_bundle_sha256 {
         Some(raw) => {
@@ -680,6 +721,23 @@ pub fn import_bundle_tar(
         }
         None => None,
     };
+
+    let archive_meta = fs::metadata(archive_path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to stat bundle archive '{}': {e}", archive_path.display()),
+        )
+    })?;
+    if !archive_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "bundle archive '{}' is not a regular file",
+                archive_path.display()
+            ),
+        ));
+    }
+    let archive_len = archive_meta.len();
 
     fs::create_dir_all(store_dir)?;
     let nonce = SystemTime::now()
@@ -699,6 +757,9 @@ pub fn import_bundle_tar(
 
     let mut seen_files: BTreeSet<String> = BTreeSet::new();
     let mut total_bytes: u64 = 0;
+    let mut extracted_bytes: u64 = 0;
+    let mut bytes_consumed: u64 = 0;
+    let mut entry_count: usize = 0;
     let mut header = [0u8; 512];
     let mut top_prefix: Option<String> = None;
 
@@ -713,9 +774,21 @@ pub fn import_bundle_tar(
                 "truncated tar header in bundle archive",
             ));
         }
+        bytes_consumed = bytes_consumed.saturating_add(512);
         if header.iter().all(|&b| b == 0) {
             // Reached end-of-archive zero block.
             break;
+        }
+
+        entry_count += 1;
+        if entry_count > limits.max_entries {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "tar bomb guard: archive exceeds maximum entry count ({})",
+                    limits.max_entries
+                ),
+            ));
         }
 
         verify_tar_checksum(&header)?;
@@ -724,15 +797,71 @@ pub fn import_bundle_tar(
         let mode_raw = parse_tar_octal(&header[100..108], "mode")? as u32;
         let typeflag = header[156];
 
+        let padded_size = size
+            .checked_add(511)
+            .map(|v| (v / 512) * 512)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("tar bomb guard: entry '{raw_name}' size {size} overflows"),
+                )
+            })?;
+        let end_offset = bytes_consumed.checked_add(padded_size).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("tar bomb guard: entry '{raw_name}' size {size} overflows archive offset"),
+            )
+        })?;
+        if end_offset > archive_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "tar bomb guard: entry '{raw_name}' declares size {size} exceeding remaining archive bytes ({})",
+                    archive_len.saturating_sub(bytes_consumed)
+                ),
+            ));
+        }
+
         match typeflag {
             b'5' => {
+                if size != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "tar bomb guard: directory entry '{raw_name}' has non-zero size {size}"
+                        ),
+                    ));
+                }
                 // Directory entry: validate path safety and skip (directories are created on demand).
                 let _ = normalize_tar_bundle_path(&raw_name, true, &mut top_prefix)?;
-                skip_tar_payload(&mut file, size)?;
                 continue;
             }
             b'0' | 0 => {
                 let rel = normalize_tar_bundle_path(&raw_name, false, &mut top_prefix)?;
+                if rel == "manifest.card" && size > limits.max_manifest_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "tar bomb guard: manifest.card size ({size} bytes) exceeds limit ({} bytes)",
+                            limits.max_manifest_bytes
+                        ),
+                    ));
+                }
+                extracted_bytes = extracted_bytes.checked_add(size).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "tar bomb guard: cumulative extracted size overflow",
+                    )
+                })?;
+                if extracted_bytes > limits.max_total_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "tar bomb guard: extracted size ({extracted_bytes} bytes) exceeds limit ({} bytes)",
+                            limits.max_total_bytes
+                        ),
+                    ));
+                }
                 if !seen_files.insert(rel.clone()) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -744,6 +873,7 @@ pub fn import_bundle_tar(
                     fs::create_dir_all(parent)?;
                 }
                 copy_exact_tar_payload(&mut file, &dst, size)?;
+                bytes_consumed = end_offset;
                 let sanitized_mode = if rel.starts_with("bin/") || rel.starts_with("lib/") {
                     0o755
                 } else if mode_raw & 0o111 != 0 && rel != "manifest.card" {
@@ -1052,18 +1182,6 @@ fn read_exact_or_eof(r: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
-fn skip_tar_payload(file: &mut File, size: u64) -> io::Result<()> {
-    let padded = size.div_ceil(512) * 512;
-    let mut rem = padded;
-    let mut sink = [0u8; 8192];
-    while rem > 0 {
-        let chunk = (rem as usize).min(sink.len());
-        file.read_exact(&mut sink[..chunk])?;
-        rem -= chunk as u64;
-    }
-    Ok(())
-}
-
 fn copy_exact_tar_payload(file: &mut File, dst: &Path, size: u64) -> io::Result<()> {
     let mut out = File::create(dst)?;
     let mut rem = size;
@@ -1282,6 +1400,103 @@ mod tests {
 
         // 3. Verify zero staging residue in store_bad after failed imports.
         let leftover: Vec<_> = fs::read_dir(&store_bad).unwrap().collect();
+        assert!(leftover.is_empty(), "expected zero staging residue, got {leftover:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tar_bomb_guards_reject_entry_flood_lying_size_oversized_manifest_and_total_cap() {
+        let tmp = std::env::temp_dir().join(format!("taut-tar-bomb-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = tmp.join("store");
+
+        // 1. Entry-count flood bomb (10 tiny 0-byte files with max_entries = 4).
+        let flood_tar = tmp.join("flood.tar");
+        {
+            let mut f = File::create(&flood_tar).unwrap();
+            for i in 0..10 {
+                let h = build_ustar_header(&format!("share/f{i}.txt"), 0, 0o644).unwrap();
+                f.write_all(&h).unwrap();
+            }
+            f.write_all(&[0u8; 1024]).unwrap();
+        }
+        let err = import_bundle_tar_with_limits(
+            &flood_tar,
+            &store,
+            None,
+            ImportLimits {
+                max_entries: 4,
+                ..ImportLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("maximum entry count"), "{err}");
+
+        // 2. Lying header size (claims 100 MB inside a 1.5 KB archive) rejected in O(1).
+        let lying_tar = tmp.join("lying.tar");
+        {
+            let mut f = File::create(&lying_tar).unwrap();
+            let h = build_ustar_header("share/huge.bin", 100 * 1024 * 1024, 0o644).unwrap();
+            f.write_all(&h).unwrap();
+            f.write_all(&[0u8; 1024]).unwrap();
+        }
+        let err = import_bundle_tar(&lying_tar, &store, None).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeding remaining archive bytes"),
+            "{err}"
+        );
+
+        // 3. Oversized manifest.card RAM-spike guard.
+        let big_manifest_tar = tmp.join("big-manifest.tar");
+        {
+            let mut f = File::create(&big_manifest_tar).unwrap();
+            let payload = vec![b'a'; 2048];
+            let h = build_ustar_header("manifest.card", payload.len() as u64, 0o644).unwrap();
+            f.write_all(&h).unwrap();
+            f.write_all(&payload).unwrap();
+            f.write_all(&[0u8; 1024]).unwrap();
+        }
+        let err = import_bundle_tar_with_limits(
+            &big_manifest_tar,
+            &store,
+            None,
+            ImportLimits {
+                max_manifest_bytes: 512,
+                ..ImportLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("manifest.card size"), "{err}");
+
+        // 4. Total extracted byte budget guard.
+        let cap_tar = tmp.join("cap.tar");
+        {
+            let mut f = File::create(&cap_tar).unwrap();
+            let payload = vec![b'z'; 4096];
+            let h = build_ustar_header("share/blob.bin", payload.len() as u64, 0o644).unwrap();
+            f.write_all(&h).unwrap();
+            f.write_all(&payload).unwrap();
+            f.write_all(&[0u8; 1024]).unwrap();
+        }
+        let err = import_bundle_tar_with_limits(
+            &cap_tar,
+            &store,
+            None,
+            ImportLimits {
+                max_total_bytes: 1024,
+                ..ImportLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("extracted size") && err.to_string().contains("exceeds limit"),
+            "{err}"
+        );
+
+        // Zero staging residue across all 4 rejected tar bombs!
+        let leftover: Vec<_> = fs::read_dir(&store).unwrap().collect();
         assert!(leftover.is_empty(), "expected zero staging residue, got {leftover:?}");
 
         let _ = fs::remove_dir_all(&tmp);

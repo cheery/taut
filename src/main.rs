@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use taut::bundle::{
-    PackOptions, default_store_dir, export_bundle_tar, import_bundle_tar, list_bundles,
-    load_bundle_manifest, pack_bundle, resolve_bundle_ref, verify_bundle_dir,
+    ImportLimits, PackOptions, default_store_dir, export_bundle_tar, import_bundle_tar_with_limits,
+    list_bundles, load_bundle_manifest, pack_bundle, resolve_bundle_ref, verify_bundle_dir,
 };
-use taut::canvas::{Canvas, ResourceLimits};
+use taut::canvas::{Canvas, ResourceLimits, parse_byte_size};
 use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_card, send_command};
 use taut::diff::diff_canvases;
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
@@ -411,7 +411,7 @@ fn print_usage() {
     eprintln!("  taut journal <log_file> | hash <binary> | mcp-config [--sock <path>]");
     eprintln!("  taut pack <binary> --name <name> [--store <dir>] [--args <str>] [--lib <so>]* [--asset <file>]* [--bundle-libs] [--verify-card <card>] [--verify-expect <str>]");
     eprintln!("  taut bundle export <sha256:<hex>|dir> [--out <file.tar>] [--store <dir>]");
-    eprintln!("  taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>]");
+    eprintln!("  taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>] [--max-bytes <size>]");
     eprintln!("  taut bundles [--store <dir>] | bundle-verify <sha256:<hex>|dir> [--store <dir>]");
     eprintln!("  taut service render|install <canvas_file> [--name <unit>] [--unit-dir <dir>] [--state-dir <dir>] [--sock <path>] [--enable]");
     eprintln!("  taut service uninstall [--name <unit>] [--unit-dir <dir>]");
@@ -640,7 +640,7 @@ fn run_bundle_cmd(args: &[String]) -> io::Result<()> {
             let archive = args.get(1).map(PathBuf::from).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "usage: taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>]",
+                    "usage: taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>] [--max-bytes <size>]",
                 )
             })?;
             let flags = &args[2..];
@@ -649,7 +649,12 @@ fn run_bundle_cmd(args: &[String]) -> io::Result<()> {
                 None => default_store_dir()?,
             };
             let expected = parse_flag(flags, "--expect");
-            let imported = import_bundle_tar(&archive, &store, expected)?;
+            let mut limits = ImportLimits::default();
+            if let Some(max_str) = parse_flag(flags, "--max-bytes") {
+                limits.max_total_bytes = parse_byte_size(max_str)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            }
+            let imported = import_bundle_tar_with_limits(&archive, &store, expected, limits)?;
             println!(
                 "bundle_import: ok\nname: {}\nbundle: sha256:{}\nentry: {}\nfiles: {}\nbytes: {}\ndeduplicated: {}\npath: {}",
                 imported.manifest.name,
