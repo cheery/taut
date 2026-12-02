@@ -917,7 +917,7 @@ fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, Pa
                         message: "empty 'state_dir' field".to_string(),
                     });
                 }
-                state_dir = Some(PathBuf::from(val));
+                state_dir = Some(expand_tilde_path(val)?);
             }
             "snapshot_exclude" => {
                 for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
@@ -1269,7 +1269,12 @@ fn parse_bool(field: &str, val: &str) -> Result<bool, ParseError> {
 }
 
 fn expand_tilde_path(val: &str) -> Result<PathBuf, ParseError> {
-    if let Some(rest) = val.strip_prefix("~/") {
+    if val == "~" {
+        let home = std::env::var_os("HOME").ok_or_else(|| ParseError {
+            message: format!("cannot expand '~' in '{val}': HOME is not set"),
+        })?;
+        Ok(PathBuf::from(home))
+    } else if let Some(rest) = val.strip_prefix("~/") {
         let home = std::env::var_os("HOME").ok_or_else(|| ParseError {
             message: format!("cannot expand '~/' in '{val}': HOME is not set"),
         })?;
@@ -1744,5 +1749,27 @@ exec: /bin/sh -c
             Canvas::parse("node: bad\ncmd: /bin/true\nseccomp: pure\ntcp_bind: 8000\n")
                 .unwrap_err();
         assert!(pure_err.message.contains("seccomp: pure"), "{pure_err}");
+    }
+
+    #[test]
+    fn state_dir_expands_tilde_like_other_paths() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME set in test env"));
+        let canvas = Canvas::parse(
+            "node: api\n\
+             cmd: /bin/true\n\
+             state_dir: ~/.local/state/taut-test/api\n\
+             ro_path: ~/projects/demo\n\
+             \n\
+             node: home_only\n\
+             cmd: /bin/true\n\
+             state_dir: ~\n",
+        )
+        .expect("parse tilde state_dir");
+        assert_eq!(
+            canvas.nodes["api"].state_dir,
+            Some(home.join(".local/state/taut-test/api"))
+        );
+        assert_eq!(canvas.nodes["api"].ro_paths, vec![home.join("projects/demo")]);
+        assert_eq!(canvas.nodes["home_only"].state_dir, Some(home));
     }
 }

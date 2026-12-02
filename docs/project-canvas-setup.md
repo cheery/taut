@@ -68,8 +68,10 @@ verify_card: STATUS
 verify_expect: status: ready
 
 # Node / Vite frontend (localhost:5173 + proxy to 8000 — outbound internet blocked!)
+# `--pull api` acquires a live kernel lease on `api` while `web` runs, so pinning `web`
+# automatically wakes `api` and unpinning `web` lets both freeze/stop after cooldown.
 node: web
-cmd: taut_shim daemon --ready-tcp 127.0.0.1:5173 --ready-timeout-ms 15000 -- /usr/bin/node <PROJECT>/node_modules/vite/bin/vite.js <PROJECT>/frontend --host 127.0.0.1 --port 5173
+cmd: taut_shim daemon --pull api --ready-tcp 127.0.0.1:5173 --ready-timeout-ms 15000 -- /usr/bin/node <PROJECT>/node_modules/vite/bin/vite.js <PROJECT>/frontend --host 127.0.0.1 --port 5173
 # If Node is installed via nvm/fnm/volta outside /usr, add its directory and use its binary above:
 # exec_path: ~/.nvm/versions/node/v22.x.x
 env: VITE_CACHE_DIR=/home/<USER>/.local/state/taut-<NAME>/web/vite-cache
@@ -200,10 +202,10 @@ Restart `agy` inside `<PROJECT>` to pick up `.agents/plugins/taut-<NAME>/`, then
 
 - **Watch live:** `taut top --name taut-<NAME>`
 - **Inspect or check reviews:** `taut status --name taut-<NAME>`, `taut reviews --name taut-<NAME>`
-- **Start the full stack from `agy`:** `taut_pin("api")` and `taut_pin("web")` (or `taut_call("web", "STATUS")`)
+- **Start the full stack:** `taut pin web --name taut-<NAME>` (or `taut_pin("web")` from `agy`) — `--pull api` automatically wakes `api` via kernel lease!
 - **Check server logs from `agy`:** `taut_logs("api")`, `taut_logs("web")`, `taut_faults()`
 - **Run tests safely from `agy`:** `taut_step("test", "<PROJECT>/.venv/bin/pytest <PROJECT>")`
-- **Spin everything down when idle:** `taut_unpin("web")` and `taut_unpin("api")` — Taut automatically freezes and stops both servers after `cooldown_ms`.
+- **Spin everything down when idle:** `taut unpin web --name taut-<NAME>` (or `taut_unpin("web")`) — Taut freezes/stops `web`, drops its lease on `api`, and freezes/stops `api` automatically after `cooldown_ms`.
 
 ---
 

@@ -10,6 +10,8 @@
 //! - Supervisor -> Component: `QUIESCE <reason>`
 //! - Supervisor -> Component: `ERR <reason>`
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
@@ -62,6 +64,8 @@ pub enum ControlEvent {
 
 pub struct TautClient {
     ctrl_fd: OwnedFd,
+    /// Control events (`ACCEPT`/`QUIESCE`) that arrived while awaiting a synchronous `PULL`/`ANDON` reply.
+    pending_events: RefCell<VecDeque<ControlEvent>>,
 }
 
 impl TautClient {
@@ -78,11 +82,18 @@ impl TautClient {
         })?;
         Ok(Self {
             ctrl_fd: unsafe { OwnedFd::from_raw_fd(raw) },
+            pending_events: RefCell::new(VecDeque::new()),
         })
     }
 
     pub fn ctrl_raw_fd(&self) -> RawFd {
         self.ctrl_fd.as_raw_fd()
+    }
+
+    /// True if any supervisor `ACCEPT` or `QUIESCE` events were buffered during an earlier `pull()`/`pull_andon()`.
+    /// Callers multiplexing `ctrl_raw_fd()` in `poll()` should drain these via `next_event()`/`accept()` before sleeping.
+    pub fn has_pending_events(&self) -> bool {
+        !self.pending_events.borrow().is_empty()
     }
 
     /// Return the explicit supervisor-granted state directory (`TAUT_STATE_DIR`), if declared.
@@ -96,47 +107,87 @@ impl TautClient {
         Ok(PathBuf::from(val))
     }
 
+    fn try_buffer_async_event(&self, msg: &str, fds: &mut Vec<OwnedFd>) -> io::Result<bool> {
+        if let Some(caller) = msg.strip_prefix("ACCEPT ") {
+            let data_fd = fds.pop().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "ACCEPT missing data fd")
+            })?;
+            self.pending_events.borrow_mut().push_back(ControlEvent::Accept {
+                caller: caller.to_string(),
+                data_fd,
+            });
+            return Ok(true);
+        }
+        if msg == "QUIESCE" || msg.starts_with("QUIESCE ") {
+            let reason = msg
+                .strip_prefix("QUIESCE")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            self.pending_events
+                .borrow_mut()
+                .push_back(ControlEvent::Quiesce { reason });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Pull a capability handle to `target` from the supervisor.
+    ///
+    /// Any `ACCEPT` or `QUIESCE` packets already queued on `TAUT_CTRL_FD` ahead of the
+    /// supervisor's `GRANT`/`ERR` reply are buffered and returned by subsequent `next_event()`/`accept()` calls.
     pub fn pull(&self, target: &str) -> io::Result<CapabilityHandle> {
         linux::send_text(self.ctrl_fd.as_raw_fd(), &format!("PULL {target}"))?;
-        let Some((bytes, mut fds)) = linux::recv_packet_with_fds(self.ctrl_fd.as_raw_fd())? else {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "supervisor closed control socket",
-            ));
-        };
-        let msg = String::from_utf8_lossy(&bytes);
-        if let Some(err) = msg.strip_prefix("ERR ") {
-            return Err(io::Error::other(err.to_string()));
+        loop {
+            let Some((bytes, mut fds)) = linux::recv_packet_with_fds(self.ctrl_fd.as_raw_fd())?
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "supervisor closed control socket",
+                ));
+            };
+            let msg = String::from_utf8_lossy(&bytes);
+            if self.try_buffer_async_event(&msg, &mut fds)? {
+                continue;
+            }
+            if let Some(err) = msg.strip_prefix("ERR ") {
+                return Err(io::Error::other(err.to_string()));
+            }
+            if !msg.starts_with("GRANT ") || fds.len() != 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected supervisor reply '{msg}' with {} fds", fds.len()),
+                ));
+            }
+            let lease_fd = fds.pop().unwrap();
+            let data_fd = fds.pop().unwrap();
+            return Ok(CapabilityHandle {
+                data_fd,
+                _lease_fd: lease_fd,
+            });
         }
-        if !msg.starts_with("GRANT ") || fds.len() != 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected supervisor reply '{msg}' with {} fds", fds.len()),
-            ));
-        }
-        let lease_fd = fds.pop().unwrap();
-        let data_fd = fds.pop().unwrap();
-        Ok(CapabilityHandle {
-            data_fd,
-            _lease_fd: lease_fd,
-        })
     }
 
     /// Pull the Canvas Andon cord from inside a Taut-native component, halting the line for human inspection.
     pub fn pull_andon(&self, reason: &str) -> io::Result<()> {
         linux::send_text(self.ctrl_fd.as_raw_fd(), &format!("ANDON {reason}"))?;
-        let Some((bytes, _)) = linux::recv_packet_with_fds(self.ctrl_fd.as_raw_fd())? else {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "supervisor closed control socket",
-            ));
-        };
-        let msg = String::from_utf8_lossy(&bytes);
-        if let Some(err) = msg.strip_prefix("ERR ") {
-            return Err(io::Error::other(err.to_string()));
+        loop {
+            let Some((bytes, mut fds)) = linux::recv_packet_with_fds(self.ctrl_fd.as_raw_fd())?
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "supervisor closed control socket",
+                ));
+            };
+            let msg = String::from_utf8_lossy(&bytes);
+            if self.try_buffer_async_event(&msg, &mut fds)? {
+                continue;
+            }
+            if let Some(err) = msg.strip_prefix("ERR ") {
+                return Err(io::Error::other(err.to_string()));
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     /// Acknowledge a supervisor `QUIESCE` request after flushing in-memory state cleanly.
@@ -147,6 +198,9 @@ impl TautClient {
     /// Block waiting for the next supervisor control event (`ACCEPT` or `QUIESCE`).
     /// Returns `Ok(None)` when the supervisor closes the control socket.
     pub fn next_event(&self) -> io::Result<Option<ControlEvent>> {
+        if let Some(ev) = self.pending_events.borrow_mut().pop_front() {
+            return Ok(Some(ev));
+        }
         let Some((bytes, mut fds)) = linux::recv_packet_with_fds(self.ctrl_fd.as_raw_fd())? else {
             return Ok(None);
         };

@@ -303,3 +303,14 @@ Append-only record of verified learnings, invalidated assumptions, environment f
     2. `tcp_bind:` / `tcp_connect:` using kernel `LANDLOCK_RULE_NET_PORT` ([`src/landlock.rs`](src/landlock.rs), [`src/canvas.rs`](src/canvas.rs), [`src/diff.rs`](src/diff.rs), [`src/supervisor/`](src/supervisor/mod.rs)) so localhost dev servers bind/proxy only declared ports while outbound internet (80/443) stays blocked at the kernel boundary.
   - **Project-scoped setup guide**: Added [`docs/project-canvas-setup.md`](docs/project-canvas-setup.md) documenting workspace-local `.agents/plugins/taut-<project>/` scoping and comparing in-repo `app.canvas` vs. separated approved `~/.config/taut/<project>.canvas`.
 - **Test suite**: 78/78 passing (37 unit + 41 real-process integration tests including [`tests/p6_6_exec_path_and_net_ports.rs`](tests/p6_6_exec_path_and_net_ports.rs)), 0 external crates, 0 compiler warnings.
+
+## 2026-12-02 — Real-Host Bugfix: `state_dir:` Tilde Expansion & `taut_shim daemon --pull`
+
+- **Real-host catches on `taut-fairbusiness`**:
+  1. `state_dir:` in [`src/canvas.rs`](src/canvas.rs) previously used raw `PathBuf::from(val)` instead of `expand_tilde_path(val)?` (unlike `ro_path`/`rw_path`/`exec_path`), causing `state_dir: ~/.local/state/...` under a systemd `WorkingDirectory=~/.config/taut` to create a literal `~/.config/taut/~/.local/state/...` directory instead of using the real `$HOME/.local/state/...` database.
+  2. `taut_shim daemon` previously had no mechanism to pull declared upstream dependencies, so `pulls: api` on `web` only acted as an ACL whitelist and `taut pin web` never woke `api`.
+- **Fixes ([`src/canvas.rs`](src/canvas.rs), [`src/client.rs`](src/client.rs), [`src/bin/taut_shim.rs`](src/bin/taut_shim.rs), [`docs/project-canvas-setup.md`](docs/project-canvas-setup.md))**:
+  - Wired `state_dir:` through `expand_tilde_path(val)?` (supporting both `~/...` and exact `~`).
+  - Added repeatable/comma-separated `--pull <node>` to `taut_shim daemon` so wrapped servers acquire and hold kernel capability leases on upstream nodes (`taut pin web` automatically wakes `api`; `taut unpin web` releases the lease so `api` freezes/stops after cooldown; `STATUS` surfaces `pulled: ...`), and deferred `QUIESCE_ACK` until after the wrapped child stops cleanly.
+  - Added `pending_events` buffering in [`TautClient`](src/client.rs) so `ACCEPT`/`QUIESCE` packets already queued on `TAUT_CTRL_FD` ahead of a `PULL`/`ANDON` reply (e.g., cold-start `taut call` / `taut verify`) are never lost or misread.
+- **Test suite**: All unit & integration tests passing (39 unit + 42 integration including `state_dir_expands_tilde_like_other_paths` and `shim_daemon_pull_wakes_and_releases_upstream_dependency_and_verifies`), 0 external crates, 0 compiler warnings.

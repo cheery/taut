@@ -255,3 +255,171 @@ while True:\n\
     drop(daemon);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shim_daemon_pull_wakes_and_releases_upstream_dependency_and_verifies() {
+    let root = std::env::temp_dir().join(format!("taut-p2-2-daemon-pull-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let snaps = root.join("snaps");
+    let sock = root.join("taut.sock");
+    let canvas_path = root.join("stack.canvas");
+    fs::create_dir_all(&root).unwrap();
+
+    // Pick two free loopback ports (api + web).
+    let (api_port, web_port) = {
+        let l1 = TcpListener::bind("127.0.0.1:0").expect("api port");
+        let l2 = TcpListener::bind("127.0.0.1:0").expect("web port");
+        (l1.local_addr().unwrap().port(), l2.local_addr().unwrap().port())
+    };
+    let api_addr = format!("127.0.0.1:{api_port}");
+    let web_addr = format!("127.0.0.1:{web_port}");
+
+    let srv_script = root.join("srv.py");
+    fs::write(
+        &srv_script,
+        "import socket, sys, os\n\
+         port = int(sys.argv[1])\n\
+         tag = sys.argv[2]\n\
+         s = socket.socket()\n\
+         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+         s.bind(('127.0.0.1', port))\n\
+         s.listen(8)\n\
+         while True:\n\
+         \x20\x20\x20\x20c, _ = s.accept()\n\
+         \x20\x20\x20\x20data = c.recv(1024)\n\
+         \x20\x20\x20\x20if data:\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20c.sendall(f'{tag}:{os.getpid()}:'.encode() + data)\n\
+         \x20\x20\x20\x20c.close()\n",
+    )
+    .unwrap();
+
+    fs::write(
+        &canvas_path,
+        format!(
+            "node: api\n\
+             cmd: {} daemon --ready-tcp {api_addr} -- /usr/bin/python3 {} {api_port} api\n\
+             ro_path: {}\n\
+             tcp_bind: {api_port}\n\
+             tcp_connect: {api_port}\n\
+             pulls: none\n\
+             cooldown_ms: 300\n\
+             verify_card: STATUS\n\
+             verify_expect: status: ready\n\
+             \n\
+             node: web\n\
+             cmd: {} daemon --pull api --ready-tcp {web_addr} -- /usr/bin/python3 {} {web_port} web\n\
+             ro_path: {}\n\
+             tcp_bind: {web_port}\n\
+             tcp_connect: {web_port}, {api_port}\n\
+             pulls: api\n\
+             cooldown_ms: 250\n\
+             verify_card: STATUS\n\
+             verify_expect: status: ready\n",
+            shim_bin(),
+            srv_script.display(),
+            root.display(),
+            shim_bin(),
+            srv_script.display(),
+            root.display(),
+        ),
+    )
+    .unwrap();
+
+    // 1. `taut verify` exercises cold-start ACCEPT arriving ahead of web's `PULL api` reply!
+    let verify_out = Command::new(taut_bin())
+        .args(["verify", &canvas_path.to_string_lossy()])
+        .output()
+        .expect("run taut verify");
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    let verify_stderr = String::from_utf8_lossy(&verify_out.stderr);
+    assert!(
+        verify_out.status.success(),
+        "taut verify should pass when web --pull api:\nstdout:\n{verify_stdout}\nstderr:\n{verify_stderr}"
+    );
+    assert!(verify_stdout.contains("node: web\nresult: pass"), "{verify_stdout}");
+
+    // 2. Live daemon: pinning ONLY `web` automatically wakes `api` via kernel lease!
+    let daemon = spawn_daemon(&canvas_path, &sock, &snaps);
+
+    let s0 = send_command(&sock, "STATUS").unwrap();
+    assert!(s0.contains("node: api\nstate: stopped"), "{s0}");
+    assert!(s0.contains("node: web\nstate: stopped"), "{s0}");
+
+    let pin_resp = send_command(&sock, "PIN web").unwrap();
+    assert!(pin_resp.starts_with("OK"), "{pin_resp}");
+
+    // Wait for BOTH web and api to be running, with api held by web's lease (NOT pinned!).
+    let s_up = poll_status_until(&sock, Duration::from_secs(4), |s| {
+        s.contains("node: web\nstate: running")
+            && s.contains("node: api\nstate: running")
+            && s.contains("pinned: false\nleases: 1")
+    });
+    assert!(s_up.contains("node: api\nstate: running"), "{s_up}");
+
+    // Verify `STATUS` card on `web` reports `pulled: api` and `api`'s TCP endpoint serves traffic.
+    {
+        let h = pull_external(&sock, "web").expect("pull web");
+        h.send_card("STATUS").unwrap();
+        let rep = h.recv_card().unwrap().unwrap();
+        assert!(rep.contains("status: ready"), "{rep}");
+        assert!(rep.contains("pulled: api"), "{rep}");
+
+        // Wait briefly for api TCP socket to finish binding in parallel.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut resp = String::new();
+        while Instant::now() < deadline {
+            if let Ok(mut tcp) = TcpStream::connect(&api_addr) {
+                tcp.write_all(b"ping").unwrap();
+                tcp.read_to_string(&mut resp).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(resp.starts_with("api:"), "expected api reply, got '{resp}'");
+    }
+
+    // 3. Unpinning `web` stops `web` after cooldown -> kernel releases lease -> `api` stops cleanly too!
+    let unpin_resp = send_command(&sock, "UNPIN web").unwrap();
+    assert!(unpin_resp.starts_with("OK"), "{unpin_resp}");
+
+    poll_status_until(&sock, Duration::from_secs(4), |s| {
+        s.contains("node: web\nstate: stopped") && s.contains("node: api\nstate: stopped")
+    });
+
+    drop(daemon);
+
+    // 4. Poka-Yoke: `--pull api` without `pulls: api` in manifest is rejected cleanly!
+    let denied_canvas = root.join("denied.canvas");
+    fs::write(
+        &denied_canvas,
+        format!(
+            "node: api\n\
+             cmd: {} daemon -- /usr/bin/python3 -c 'import time; time.sleep(30)'\n\
+             pulls: none\n\
+             \n\
+             node: web\n\
+             cmd: {} daemon --pull api -- /usr/bin/python3 -c 'import time; time.sleep(30)'\n\
+             pulls: none\n\
+             verify_card: STATUS\n\
+             verify_expect: status: ready\n",
+            shim_bin(),
+            shim_bin(),
+        ),
+    )
+    .unwrap();
+    let denied_out = Command::new(taut_bin())
+        .args(["verify", &denied_canvas.to_string_lossy(), "--node", "web"])
+        .output()
+        .expect("run denied verify");
+    assert!(
+        !denied_out.status.success(),
+        "verify must fail when --pull target is not allowed in pulls:"
+    );
+    let denied_stdout = String::from_utf8_lossy(&denied_out.stdout);
+    assert!(
+        denied_stdout.contains("pull_rejected") || denied_stdout.contains("pull denied"),
+        "{denied_stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

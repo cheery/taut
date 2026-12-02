@@ -10,10 +10,11 @@
 //!    Structured command runner: each incoming `SOCK_SEQPACKET` card runs `<program>`
 //!    inside `TAUT_STATE_DIR` (if granted) and returns a structured text card with
 //!    `status`, `exit_code`, `stdout`, and `stderr`.
-//! 2. `taut_shim daemon [--ready-tcp <host:port>] [--ready-timeout-ms <ms>] -- <program> [args...]`
-//!    Pull-activated daemon wrapper: starts `<program>`, waits for optional TCP readiness,
-//!    monitors child liveness via `pidfd_open`, responds to `STATUS`/`ENDPOINT`/`PING`
-//!    cards, and tears down the child cleanly when unpulled.
+//! 2. `taut_shim daemon [--pull <node>]... [--ready-tcp <host:port>] [--ready-timeout-ms <ms>] -- <program> [args...]`
+//!    Pull-activated daemon wrapper: pulls any declared upstream Canvas dependencies
+//!    (holding their kernel leases for its lifetime), starts `<program>`, waits for
+//!    optional TCP readiness, monitors child liveness via `pidfd_open`, responds to
+//!    `STATUS`/`ENDPOINT`/`PING` cards, and tears down the child cleanly when unpulled.
 
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -21,7 +22,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use taut::client::TautClient;
+use taut::client::{CapabilityHandle, ControlEvent, TautClient};
 use taut::linux::{self, POLLERR, POLLHUP, POLLIN, PollFd};
 
 const MAX_OUTPUT_BYTES: usize = 48 * 1024;
@@ -41,12 +42,26 @@ fn main() -> io::Result<()> {
             run_exec_mode(client, &cmd[0], &cmd[1..])
         }
         "daemon" => {
+            let mut pull_targets: Vec<String> = Vec::new();
             let mut ready_tcp: Option<String> = None;
             let mut ready_timeout_ms: u64 = 5000;
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
                     "--" => break,
+                    "--pull" => {
+                        i += 1;
+                        let Some(val) = args.get(i) else {
+                            eprintln!("taut_shim daemon: --pull requires a node name");
+                            std::process::exit(2);
+                        };
+                        for tok in val.split(',') {
+                            let t = tok.trim();
+                            if !t.is_empty() && !pull_targets.iter().any(|x| x == t) {
+                                pull_targets.push(t.to_string());
+                            }
+                        }
+                    }
                     "--ready-tcp" => {
                         i += 1;
                         ready_tcp = args.get(i).cloned();
@@ -69,6 +84,7 @@ fn main() -> io::Result<()> {
                 client,
                 &cmd[0],
                 &cmd[1..],
+                &pull_targets,
                 ready_tcp.as_deref(),
                 Duration::from_millis(ready_timeout_ms),
             )
@@ -85,7 +101,7 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  taut_shim exec -- <program> [base_args...]");
     eprintln!(
-        "  taut_shim daemon [--ready-tcp <host:port>] [--ready-timeout-ms <ms>] -- <program> [args...]"
+        "  taut_shim daemon [--pull <node>]... [--ready-tcp <host:port>] [--ready-timeout-ms <ms>] -- <program> [args...]"
     );
 }
 
@@ -255,11 +271,25 @@ fn run_daemon_mode(
     client: TautClient,
     program: &str,
     args: &[String],
+    pull_targets: &[String],
     ready_tcp: Option<&str>,
     ready_timeout: Duration,
 ) -> io::Result<()> {
     let shim_pid = std::process::id();
     let state_dir = TautClient::state_dir().ok();
+
+    // Pull upstream dependencies before starting the wrapped daemon so they wake/thaw in parallel
+    // and stay leased for the entire lifetime of this daemon.
+    let mut pull_handles: Vec<CapabilityHandle> = Vec::with_capacity(pull_targets.len());
+    for target in pull_targets {
+        match client.pull(target) {
+            Ok(h) => pull_handles.push(h),
+            Err(e) => {
+                eprintln!("[taut_shim] failed to pull dependency '{target}': {e}");
+                return Err(e);
+            }
+        }
+    }
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -298,10 +328,28 @@ fn run_daemon_mode(
     }
 
     let endpoint = ready_tcp.unwrap_or("none");
+    let pulled_summary = if pull_targets.is_empty() {
+        None
+    } else {
+        Some(pull_targets.join(", "))
+    };
     let mut peers: Vec<OwnedFd> = Vec::new();
     let mut exit_code = 0i32;
+    let mut quiesce_requested = false;
 
-    loop {
+    'main: loop {
+        // Drain any control events (`ACCEPT`/`QUIESCE`) buffered while pulling dependencies above.
+        while client.has_pending_events() {
+            match client.next_event()? {
+                None => break 'main,
+                Some(ControlEvent::Accept { data_fd, .. }) => peers.push(data_fd),
+                Some(ControlEvent::Quiesce { .. }) => {
+                    quiesce_requested = true;
+                    break 'main;
+                }
+            }
+        }
+
         let mut pfds = Vec::with_capacity(2 + peers.len());
         pfds.push(PollFd {
             fd: client.ctrl_raw_fd(),
@@ -333,11 +381,15 @@ fn run_daemon_mode(
             break;
         }
 
-        // 2. Incoming supervisor ACCEPT or control EOF (shutdown).
+        // 2. Incoming supervisor ACCEPT, QUIESCE, or control EOF (shutdown).
         if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
-            match client.accept()? {
+            match client.next_event()? {
                 None => break,
-                Some((_caller, data_fd)) => peers.push(data_fd),
+                Some(ControlEvent::Accept { data_fd, .. }) => peers.push(data_fd),
+                Some(ControlEvent::Quiesce { .. }) => {
+                    quiesce_requested = true;
+                    break;
+                }
             }
         }
 
@@ -351,9 +403,12 @@ fn run_daemon_mode(
             match linux::recv_packet_with_fds(fd)? {
                 None => closed.push(i),
                 Some(_) => {
-                    let reply = format!(
+                    let mut reply = format!(
                         "status: ready\nshim_pid: {shim_pid}\nchild_pid: {child_pid}\nendpoint: {endpoint}"
                     );
+                    if let Some(ref pulled) = pulled_summary {
+                        reply.push_str(&format!("\npulled: {pulled}"));
+                    }
                     let _ = linux::send_text(fd, &reply);
                 }
             }
@@ -363,10 +418,10 @@ fn run_daemon_mode(
         }
     }
 
-    // Cleanly tear down wrapped child before shim exits.
+    // Cleanly tear down wrapped child before releasing upstream leases and acknowledging QUIESCE.
     if child.try_wait()?.is_none() {
         let _ = linux::send_signal(child_pid as i32, linux::SIGTERM);
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
             if child.try_wait()?.is_some() {
                 break;
@@ -377,6 +432,10 @@ fn run_daemon_mode(
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+    drop(pull_handles);
+    if quiesce_requested {
+        let _ = client.ack_quiesce();
     }
 
     if exit_code != 0 {
