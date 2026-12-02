@@ -12,17 +12,19 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — ready to pull P5.4.)*
+*(Empty — Phases 1–5 complete!)*
 
 ---
 
 ## Ready (Next Pull)
 
-- [ ] **P5.4 — Calm Telemetry & Diagnostics Polish**: Surface per-node CPU time in `taut top` and `taut inspect`, and enrich `taut verify` failure diagnostics.
+*(Empty — awaiting live daily-driver feedback or Phase 6 direction.)*
 
 ---
 
 ## Done (Verified)
+
+- [x] **P5.4 — Calm Telemetry & Diagnostics Polish**: Added per-node CPU time accounting ([`src/freezer.rs`](src/freezer.rs): cgroup v2 `cpu.stat` `usage_usec` + `/proc/<pid>/stat` fallback via [`linux::clock_ticks_per_sec`](src/linux.rs)) surfaced in `STATUS`, `taut inspect <node>`, and [`taut top`](src/top.rs) (`CPU` column + aggregated footprint `CPU:`), and enriched [`taut verify`](src/verify.rs) with plain-language `permissions:` summaries, captured per-node `faults:`, and actionable failure `hint:` diagnostics (Landlock/host `rw_path`, `seccomp`, `pulls`, preflight/SHA-256). Verified 67/67 tests including [`tests/p5_4_telemetry_and_verify_diagnostics.rs`](tests/p5_4_telemetry_and_verify_diagnostics.rs).
 
 - [x] **P5.3 — Single-File Portable Bundles (`taut bundle export` / `import`)**: Added zero-dependency pure-Rust POSIX `ustar` `.tar` exporter & importer ([`src/bundle.rs`](src/bundle.rs): `export_bundle_tar`, `import_bundle_tar`), deterministic reproducible archives verified readable by standard Linux `tar -tf`, strict Poka-Yoke import hardening (rejecting corrupted checksums, symlinks/special files, path traversal, duplicate entries, unlisted smuggled files, and leaving zero staging residue on failure), upgraded `BundleManifest::compute_digest()` to cryptographically bind ALL manifest metadata (`args`, `verify_card`, budgets) plus file hashes, and added `taut bundle export|import|list|verify` CLI in [`src/main.rs`](src/main.rs). Verified 65/65 tests including [`tests/p5_3_bundle_export_import.rs`](tests/p5_3_bundle_export_import.rs).
 

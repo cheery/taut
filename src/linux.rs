@@ -121,7 +121,16 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, wstatus: *mut i32, options: i32) -> i32;
     fn getuid() -> u32;
+    fn sysconf(name: i32) -> i64;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+const SC_CLK_TCK: i32 = 2;
+
+/// Return the kernel clock ticks per second (`_SC_CLK_TCK`, typically 100 on Linux).
+pub fn clock_ticks_per_sec() -> u64 {
+    let v = unsafe { sysconf(SC_CLK_TCK) };
+    if v > 0 { v as u64 } else { 100 }
 }
 
 static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);

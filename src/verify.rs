@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bundle;
-use crate::canvas::{Canvas, SandboxMode, SeccompMode};
+use crate::canvas::{Canvas, NodeSpec, SandboxMode, SeccompMode};
+use crate::diff::summarize_node_permissions;
 use crate::freezer::ProcessController;
 use crate::sha256;
 use crate::supervisor::{NodeState, Supervisor};
@@ -45,9 +46,12 @@ pub struct NodeVerifyResult {
     pub passed: bool,
     pub mode: &'static str,
     pub sandbox: &'static str,
+    pub permissions: String,
     pub elapsed_ms: u128,
     pub reply: Option<String>,
     pub error: Option<String>,
+    pub faults: Vec<String>,
+    pub hint: Option<String>,
     pub stderr_tail: Vec<String>,
 }
 
@@ -86,6 +90,7 @@ impl VerifyReport {
                 format!("result: {}", if r.passed { "pass" } else { "fail" }),
                 format!("mode: {}", r.mode),
                 format!("sandbox: {}", r.sandbox),
+                format!("permissions: {}", r.permissions),
                 format!("elapsed_ms: {}", r.elapsed_ms),
             ];
             if let Some(ref rep) = r.reply {
@@ -96,6 +101,15 @@ impl VerifyReport {
             }
             if let Some(ref err) = r.error {
                 lines.push(format!("error: {err}"));
+            }
+            if !r.faults.is_empty() {
+                lines.push("faults:".to_string());
+                for f in &r.faults {
+                    lines.push(format!("  {f}"));
+                }
+            }
+            if let Some(ref hint) = r.hint {
+                lines.push(format!("hint: {hint}"));
             }
             if !r.stderr_tail.is_empty() {
                 lines.push("stderr_tail:".to_string());
@@ -213,6 +227,7 @@ pub fn verify_canvas<C: ProcessController>(
 
     for (_, node_name) in targets {
         let spec = &canvas.nodes[&node_name];
+        let permissions = summarize_node_permissions(spec);
         let sandbox_str = match (spec.sandbox, spec.seccomp) {
             (SandboxMode::Landlock, SeccompMode::Pure) => "landlock+seccomp-pure",
             (SandboxMode::Landlock, SeccompMode::Baseline) => "landlock+seccomp",
@@ -233,14 +248,19 @@ pub fn verify_canvas<C: ProcessController>(
             None => sha256::resolve_executable(&spec.program).map(|_| ()),
         });
         if let Err(reason) = preflight_res {
+            let err_str = reason.to_string();
+            let hint = diagnose_verify_hint(spec, "preflight", Some(&err_str), &[], &[]);
             results.push(NodeVerifyResult {
                 node: node_name,
                 passed: false,
                 mode: "preflight",
                 sandbox: sandbox_str,
+                permissions,
                 elapsed_ms: started.elapsed().as_millis(),
                 reply: None,
-                error: Some(reason.to_string()),
+                error: Some(err_str),
+                faults: Vec::new(),
+                hint,
                 stderr_tail: Vec::new(),
             });
             continue;
@@ -261,30 +281,52 @@ pub fn verify_canvas<C: ProcessController>(
             match sup.probe_node_card(&node_name, card, opts.timeout) {
                 Ok(reply) => {
                     let stderr_tail = sup.node_stderr_lines(&node_name).unwrap_or_default();
+                    let new_faults = collect_new_faults(&sup, faults_before);
                     if is_failure_card(&reply) {
+                        let err_str = format!("component returned failure card: {reply}");
+                        let hint = diagnose_verify_hint(
+                            spec,
+                            "contract",
+                            Some(&err_str),
+                            &new_faults,
+                            &stderr_tail,
+                        );
                         NodeVerifyResult {
                             node: node_name,
                             passed: false,
                             mode: "contract",
                             sandbox: sandbox_str,
+                            permissions,
                             elapsed_ms: started.elapsed().as_millis(),
-                            reply: Some(reply.clone()),
-                            error: Some(format!("component returned failure card: {reply}")),
+                            reply: Some(reply),
+                            error: Some(err_str),
+                            faults: new_faults,
+                            hint,
                             stderr_tail,
                         }
                     } else if let Some(ref expect) = spec.verify_expect
                         && !reply.contains(expect.as_str())
                     {
+                        let err_str =
+                            format!("reply did not contain expected substring '{expect}'");
+                        let hint = diagnose_verify_hint(
+                            spec,
+                            "contract",
+                            Some(&err_str),
+                            &new_faults,
+                            &stderr_tail,
+                        );
                         NodeVerifyResult {
                             node: node_name,
                             passed: false,
                             mode: "contract",
                             sandbox: sandbox_str,
+                            permissions,
                             elapsed_ms: started.elapsed().as_millis(),
                             reply: Some(reply),
-                            error: Some(format!(
-                                "reply did not contain expected substring '{expect}'"
-                            )),
+                            error: Some(err_str),
+                            faults: new_faults,
+                            hint,
                             stderr_tail,
                         }
                     } else {
@@ -293,23 +335,38 @@ pub fn verify_canvas<C: ProcessController>(
                             passed: true,
                             mode: "contract",
                             sandbox: sandbox_str,
+                            permissions,
                             elapsed_ms: started.elapsed().as_millis(),
                             reply: Some(reply),
                             error: None,
+                            faults: Vec::new(),
+                            hint: None,
                             stderr_tail,
                         }
                     }
                 }
                 Err(e) => {
                     let stderr_tail = sup.node_stderr_lines(&node_name).unwrap_or_default();
+                    let new_faults = collect_new_faults(&sup, faults_before);
+                    let err_str = e.to_string();
+                    let hint = diagnose_verify_hint(
+                        spec,
+                        "contract",
+                        Some(&err_str),
+                        &new_faults,
+                        &stderr_tail,
+                    );
                     NodeVerifyResult {
                         node: node_name,
                         passed: false,
                         mode: "contract",
                         sandbox: sandbox_str,
+                        permissions,
                         elapsed_ms: started.elapsed().as_millis(),
                         reply: None,
-                        error: Some(e.to_string()),
+                        error: Some(err_str),
+                        faults: new_faults,
+                        hint,
                         stderr_tail,
                     }
                 }
@@ -357,14 +414,33 @@ pub fn verify_canvas<C: ProcessController>(
             }
 
             let stderr_tail = sup.node_stderr_lines(&node_name).unwrap_or_default();
+            let new_faults = collect_new_faults(&sup, faults_before);
+            let hint = if err_msg.is_some() {
+                diagnose_verify_hint(
+                    spec,
+                    "launch",
+                    err_msg.as_deref(),
+                    &new_faults,
+                    &stderr_tail,
+                )
+            } else {
+                None
+            };
             NodeVerifyResult {
                 node: node_name,
                 passed: err_msg.is_none(),
                 mode: "launch",
                 sandbox: sandbox_str,
+                permissions,
                 elapsed_ms: started.elapsed().as_millis(),
                 reply: None,
                 error: err_msg,
+                faults: if hint.is_some() || !new_faults.is_empty() {
+                    new_faults
+                } else {
+                    Vec::new()
+                },
+                hint,
                 stderr_tail,
             }
         };
@@ -381,6 +457,68 @@ pub fn verify_canvas<C: ProcessController>(
         results,
         host_residue_clean,
     })
+}
+
+fn collect_new_faults<C: ProcessController>(sup: &Supervisor<C>, before: usize) -> Vec<String> {
+    sup.faults()
+        .iter()
+        .skip(before)
+        .map(|f| format!("[{}/{}] {}", f.source, f.kind, f.message))
+        .collect()
+}
+
+fn diagnose_verify_hint(
+    spec: &NodeSpec,
+    mode: &str,
+    error: Option<&str>,
+    faults: &[String],
+    stderr_tail: &[String],
+) -> Option<String> {
+    let combined = format!(
+        "{}\n{}\n{}",
+        error.unwrap_or(""),
+        faults.join("\n"),
+        stderr_tail.join("\n")
+    );
+    if combined.contains("pull_rejected") || combined.contains("pull denied") {
+        return Some(
+            "capability pull denied — declare the target node in 'pulls:' (default is pulls: none)"
+                .to_string(),
+        );
+    }
+    if combined.contains("Permission denied") || combined.contains("EACCES") {
+        if !spec.rw_paths.is_empty() {
+            return Some(
+                "verify strips host rw_path grants for zero host residue — write scratch files inside $TAUT_STATE_DIR"
+                    .to_string(),
+            );
+        }
+        return Some(
+            "blocked by Landlock sandbox — ensure the node only writes inside $TAUT_STATE_DIR or declare explicit ro_path/rw_path"
+                .to_string(),
+        );
+    }
+    if combined.contains("Operation not permitted") || combined.contains("EPERM") {
+        return Some(
+            "blocked by seccomp-bpf filter — review 'seccomp: pure' vs 'seccomp: baseline'"
+                .to_string(),
+        );
+    }
+    if mode == "preflight" {
+        if combined.contains("mismatch") {
+            return Some(
+                "cryptographic SHA-256 or bundle Merkle digest mismatch — re-pin with 'taut hash' or re-pack the bundle"
+                    .to_string(),
+            );
+        }
+        if combined.contains("not found") || combined.contains("No such file") {
+            return Some(
+                "executable or bundle not found — check the path in cmd:/exec:/bundle: or build the binary first"
+                    .to_string(),
+            );
+        }
+    }
+    None
 }
 
 fn is_failure_card(reply: &str) -> bool {

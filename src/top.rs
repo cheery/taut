@@ -24,6 +24,7 @@ pub struct NodeRow {
     pub leases: usize,
     pub memory_current: Option<u64>,
     pub memory_max: Option<u64>,
+    pub cpu_usage_usec: Option<u64>,
     pub tx: Option<String>,
     pub last_error: Option<String>,
 }
@@ -71,6 +72,18 @@ impl CanvasSnapshot {
         }
         any.then_some(sum)
     }
+
+    pub fn total_cpu_usage_usec(&self) -> Option<u64> {
+        let mut any = false;
+        let mut sum = 0u64;
+        for n in &self.nodes {
+            if let Some(us) = n.cpu_usage_usec {
+                any = true;
+                sum = sum.saturating_add(us);
+            }
+        }
+        any.then_some(sum)
+    }
 }
 
 /// Parse multi-card `STATUS` response text into a structured [`CanvasSnapshot`].
@@ -105,6 +118,7 @@ pub fn parse_status_cards(raw: &str) -> CanvasSnapshot {
                     .unwrap_or(0),
                 memory_current: fields.get("memory_current").and_then(|s| s.parse().ok()),
                 memory_max: fields.get("memory_max").and_then(|s| s.parse().ok()),
+                cpu_usage_usec: fields.get("cpu_usage_usec").and_then(|s| s.parse().ok()),
                 tx: fields.get("tx").map(|s| (*s).to_string()),
                 last_error: fields.get("last_error").map(|s| (*s).to_string()),
             });
@@ -226,6 +240,23 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub fn format_cpu_time(usec: u64) -> String {
+    if usec == 0 {
+        "0ms".to_string()
+    } else if usec < 1_000 {
+        "<1ms".to_string()
+    } else if usec < 1_000_000 {
+        format!("{}ms", usec / 1_000)
+    } else if usec < 60_000_000 {
+        format!("{:.2}s", usec as f64 / 1_000_000.0)
+    } else {
+        let total_secs = usec / 1_000_000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m{secs:02}s")
+    }
+}
+
 /// Render a calm, 80-column-friendly Canvas overview frame.
 pub fn render_dashboard(snap: &CanvasSnapshot, recent_events: &[String], use_ansi: bool) -> String {
     let (bold, dim, green, cyan, red, yellow, reset) = if use_ansi {
@@ -246,6 +277,10 @@ pub fn render_dashboard(snap: &CanvasSnapshot, recent_events: &[String], use_ans
     let mem_total = snap
         .total_memory_current()
         .map(format_bytes)
+        .unwrap_or_else(|| "-".to_string());
+    let cpu_total = snap
+        .total_cpu_usage_usec()
+        .map(format_cpu_time)
         .unwrap_or_else(|| "-".to_string());
 
     let andon_badge = if snap.is_andon_halted() {
@@ -271,7 +306,7 @@ pub fn render_dashboard(snap: &CanvasSnapshot, recent_events: &[String], use_ans
     if other > 0 {
         footprint.push_str(&format!("  {other} transitioning"));
     }
-    footprint.push_str(&format!("  |  Mem: {mem_total}"));
+    footprint.push_str(&format!("  |  Mem: {mem_total}  |  CPU: {cpu_total}"));
     out.push(footprint);
 
     if let Some(ref lf) = snap.last_fault {
@@ -283,8 +318,8 @@ pub fn render_dashboard(snap: &CanvasSnapshot, recent_events: &[String], use_ans
 
     out.push("-".repeat(78));
     out.push(format!(
-        "{bold}{:<18} {:<10} {:<8} {:<4} {:<6} {:<14} {}{reset}",
-        "NODE", "STATE", "PID", "PIN", "LEASES", "MEM", "DETAIL"
+        "{bold}{:<16} {:<10} {:<7} {:<4} {:<6} {:<13} {:<8} {}{reset}",
+        "NODE", "STATE", "PID", "PIN", "LEASES", "MEM", "CPU", "DETAIL"
     ));
 
     for n in &snap.nodes {
@@ -302,20 +337,25 @@ pub fn render_dashboard(snap: &CanvasSnapshot, recent_events: &[String], use_ans
             (None, Some(m)) => format!("-/{}", format_bytes(m)),
             (None, None) => "-".to_string(),
         };
+        let cpu_str = n
+            .cpu_usage_usec
+            .map(format_cpu_time)
+            .unwrap_or_else(|| "-".to_string());
         let detail = if let Some(ref err) = n.last_error {
-            format!("{red}err: {}{reset}", truncate_str(err, 36))
+            format!("{red}err: {}{reset}", truncate_str(err, 32))
         } else if let Some(ref tx) = n.tx {
             format!("tx={tx}")
         } else {
             "-".to_string()
         };
         out.push(format!(
-            "{:<18} {state_colored} {:<8} {:<4} {:<6} {:<14} {detail}",
-            truncate_str(&n.name, 18),
+            "{:<16} {state_colored} {:<7} {:<4} {:<6} {:<13} {:<8} {detail}",
+            truncate_str(&n.name, 16),
             pid_str,
             pin_str,
             n.leases,
             mem_str,
+            cpu_str,
         ));
     }
 
@@ -467,6 +507,7 @@ pinned: false
 leases: 1
 memory_max: 67108864
 memory_current: 4194304
+cpu_usage_usec: 120000
 
 node: py-tools
 state: frozen
@@ -475,6 +516,7 @@ pinned: false
 leases: 0
 memory_max: 268435456
 memory_current: 10485760
+cpu_usage_usec: 30000
 
 node: worker
 state: stopped
@@ -486,6 +528,12 @@ leases: 0
         assert_eq!(snap.wip, "1/2");
         assert_eq!(snap.footprint_counts(), (1, 1, 1, 0));
         assert_eq!(snap.total_memory_current(), Some(14 * 1024 * 1024));
+        assert_eq!(snap.total_cpu_usage_usec(), Some(150_000));
+        assert_eq!(format_cpu_time(0), "0ms");
+        assert_eq!(format_cpu_time(500), "<1ms");
+        assert_eq!(format_cpu_time(150_000), "150ms");
+        assert_eq!(format_cpu_time(1_250_000), "1.25s");
+        assert_eq!(format_cpu_time(125_000_000), "2m05s");
 
         let ev = summarize_event_card("seq: 7\nevent: pull_granted\nfrom: worker\nto: store\nlease_id: 2")
             .expect("summarize event");
@@ -493,8 +541,9 @@ leases: 0
 
         let rendered = render_dashboard(&snap, &[ev], false);
         assert!(rendered.contains("TAUT CANVAS  [cgroup-v2]  ANDON: CLEAR  WIP: 1/2  FAULTS: 0"), "{rendered}");
-        assert!(rendered.contains("Footprint: 1 running  1 frozen  1 stopped  |  Mem: 14.0M"), "{rendered}");
+        assert!(rendered.contains("Footprint: 1 running  1 frozen  1 stopped  |  Mem: 14.0M  |  CPU: 150ms"), "{rendered}");
         assert!(rendered.contains("4.0M/64.0M"), "{rendered}");
+        assert!(rendered.contains("120ms"), "{rendered}");
         assert!(rendered.contains("10.0M/256.0M"), "{rendered}");
     }
 }

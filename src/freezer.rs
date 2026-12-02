@@ -34,6 +34,11 @@ pub trait ProcessController {
     fn memory_current(&self, _node: &str) -> Option<u64> {
         None
     }
+
+    /// Return cumulative CPU usage in microseconds (`cpu.stat` `usage_usec` or `/proc/<pid>/stat`).
+    fn cpu_usage_usec(&self, _node: &str, _pid: Option<u32>) -> Option<u64> {
+        None
+    }
 }
 
 /// Rootless cgroup v2 controller operating under a user-owned delegated cgroup directory
@@ -188,6 +193,46 @@ impl ProcessController for CgroupV2Controller {
         let path = self.node_dir(node).join("memory.current");
         fs::read_to_string(path).ok()?.trim().parse().ok()
     }
+
+    fn cpu_usage_usec(&self, node: &str, pid: Option<u32>) -> Option<u64> {
+        let path = self.node_dir(node).join("cpu.stat");
+        if let Ok(content) = fs::read_to_string(path)
+            && let Some(us) = parse_cpu_usage_usec(&content)
+        {
+            return Some(us);
+        }
+        pid.and_then(read_proc_cpu_usage_usec)
+    }
+}
+
+/// Parse `usage_usec` from Linux cgroup v2 `cpu.stat`.
+pub fn parse_cpu_usage_usec(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some("usage_usec"), Some(val)) = (parts.next(), parts.next())
+            && let Ok(us) = val.parse::<u64>()
+        {
+            return Some(us);
+        }
+    }
+    None
+}
+
+/// Parse cumulative user+system CPU time in microseconds from `/proc/<pid>/stat`.
+pub fn read_proc_cpu_usage_usec(pid: u32) -> Option<u64> {
+    let content = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_cpu_usec(&content, linux::clock_ticks_per_sec())
+}
+
+pub fn parse_proc_stat_cpu_usec(content: &str, ticks_per_sec: u64) -> Option<u64> {
+    let close = content.rfind(')')?;
+    let rest = content.get(close + 1..)?;
+    let mut fields = rest.split_whitespace();
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    let total_ticks = utime.saturating_add(stime);
+    let hz = ticks_per_sec.max(1);
+    Some(total_ticks.saturating_mul(1_000_000) / hz)
 }
 
 /// Parse `oom_kill` + `oom_group_kill` counters from Linux cgroup v2 `memory.events`.
@@ -237,6 +282,10 @@ impl ProcessController for SignalGroupController {
 
     fn backend_name(&self) -> &'static str {
         "signal-pgid-fallback"
+    }
+
+    fn cpu_usage_usec(&self, _node: &str, pid: Option<u32>) -> Option<u64> {
+        pid.and_then(read_proc_cpu_usage_usec)
     }
 }
 
@@ -306,8 +355,18 @@ mod tests {
         )
         .unwrap();
         fs::write(node_dir.join("memory.current"), "4194304\n").unwrap();
+        fs::write(
+            node_dir.join("cpu.stat"),
+            "usage_usec 250000\nuser_usec 200000\nsystem_usec 50000\n",
+        )
+        .unwrap();
         assert!(cg.check_oom_killed("worker"));
         assert_eq!(cg.memory_current("worker"), Some(4_194_304));
+        assert_eq!(cg.cpu_usage_usec("worker", None), Some(250_000));
+
+        // Verify /proc/<pid>/stat CPU parsing (including comm with spaces/parens).
+        let fake_stat = "42 (my (app) 1) S 1 42 42 0 -1 4194304 10 0 0 0 15 10 0 0 20 0 1 0 100";
+        assert_eq!(parse_proc_stat_cpu_usec(fake_stat, 100), Some(250_000));
 
         cg.freeze("worker", 12345).unwrap();
         assert_eq!(

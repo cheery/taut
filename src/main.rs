@@ -1056,6 +1056,12 @@ impl ProcessController for BoxController {
             BoxController::Signal(s) => s.memory_current(node),
         }
     }
+    fn cpu_usage_usec(&self, node: &str, pid: Option<u32>) -> Option<u64> {
+        match self {
+            BoxController::Cgroup(c) => c.cpu_usage_usec(node, pid),
+            BoxController::Signal(s) => s.cpu_usage_usec(node, pid),
+        }
+    }
 }
 
 fn run_oneshot<C: ProcessController>(

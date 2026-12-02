@@ -75,9 +75,9 @@ Every principle below is tracked honestly against **what is verified today** and
   - Per-node non-blocking `stderr` ring-buffer capture (`StderrRing`, 32 lines × 512 bytes) drained deterministically before reaping, inspectable via `taut logs <node>` / `taut_logs` and embedded into `ANDON` (`stderr_tail:`) and `FAULTS` diagnostics.
   - Structured `FaultRecord` tracking and loud `STATUS` surfacing (`faults`, `last_fault`, `journal_error`, per-node `last_error` and `last_stderr`) for unexpected crashes (even when `andon_on_crash: false`), OOM kills, pull rejections, WIP limit hits, spawn/reactor errors, and supervisor I/O failures.
   - Audited and eliminated silent `let _ =` drops on supervisor journal, control socket, `chmod 0600`, and controller paths (deduplicated `SupervisorError` surfacing).
-  - Andon Cord (`andon_on_crash`, `andon_on_reject`, automatic `OOM → Andon`), `taut_shim` structured `exit_code` + `stderr` cards, and static Canvas validation.
+  - Andon Cord (`andon_on_crash`, `andon_on_reject`, automatic `OOM → Andon`), `taut_shim` structured `exit_code` + `stderr` cards, static Canvas validation, and enriched `taut inspect` / `taut verify` reports (per-node `permissions:`, captured `faults:`, and actionable `hint:` diagnostics).
 - **Open goals**:
-  - Extend structured fault/diagnostics summaries into `taut inspect <node>` and `taut verify` reports.
+  - Keep auditing any new control/runtime code paths so silent error drops never creep back in.
 
 ## 9. Human-Understandable & Learnable
 *A human must be able to understand, inspect, and learn the whole system without becoming hostage to a black box.*
@@ -109,9 +109,9 @@ Every principle below is tracked honestly against **what is verified today** and
 
 - **Verified today**:
   - Demand-driven Pull GC + `cgroup.freeze` hysteresis eliminate idle daemon sprawl; Kanban `max_pinned` prevents concurrent task overload; Andon interrupts only on genuine anomalies.
-  - Event-driven `taut top` ([`src/top.rs`](../src/top.rs)): zero-busy-poll live dashboard over `WATCH` + `STATUS` surfacing Running/Frozen/Stopped footprint, aggregated cgroup memory usage, WIP slots, and Andon status cleanly (`--once` / `NO_COLOR` supported).
+  - Event-driven `taut top` ([`src/top.rs`](../src/top.rs)): zero-busy-poll live dashboard over `WATCH` + `STATUS` surfacing Running/Frozen/Stopped footprint, aggregated cgroup memory usage, **per-node & total CPU time** (`cpu.stat` `usage_usec` / `/proc/<pid>/stat` fallback, also in `STATUS` & `taut inspect`), WIP slots, and Andon status cleanly (`--once` / `NO_COLOR` supported).
 - **Open goals**:
-  - Optional per-node CPU time / energy accounting once daily-driver telemetry needs emerge.
+  - Optional power/energy telemetry (e.g., RAPL) if laptop battery profiling becomes a daily-driver need.
 
 ## 13. Risk-Free Experimentation & Cheap Reversibility
 *Upgrading tools, testing prompts/models, or evolving a Canvas should always be one step away from clean reversal.*

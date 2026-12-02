@@ -133,6 +133,9 @@ impl<C: ProcessController> Supervisor<C> {
             if let Some(cur) = self.controller.memory_current(&node.spec.name) {
                 lines.push(format!("memory_current: {cur}"));
             }
+            if let Some(cpu_us) = self.controller.cpu_usage_usec(&node.spec.name, pid_line) {
+                lines.push(format!("cpu_usage_usec: {cpu_us}"));
+            }
             if let Some(pids) = node.spec.limits.pids_max {
                 lines.push(format!("pids_max: {pids}"));
             }
@@ -456,6 +459,9 @@ impl<C: ProcessController> Supervisor<C> {
         ));
         if let Some(cur) = self.controller.memory_current(&spec.name) {
             lines.push(format!("memory_current: {cur}"));
+        }
+        if let Some(cpu_us) = self.controller.cpu_usage_usec(&spec.name, pid_opt) {
+            lines.push(format!("cpu_usage_usec: {cpu_us}"));
         }
         lines.push(format!(
             "pids_max: {}",
