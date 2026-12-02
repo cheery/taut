@@ -143,5 +143,29 @@ fn systemd_service_cli_mcp_config_and_dev_workspace_canvas_verify() {
     assert!(cmd.ends_with("taut_mcp"), "{cmd}");
     assert!(mcp_stdout.contains("/tmp/taut-custom.sock"), "{mcp_stdout}");
 
+    // 6. `taut mcp-config --name taut-work` names the server & socket consistently,
+    //    and combining `--name` + `--sock` is rejected cleanly.
+    let named_out = Command::new(taut_bin())
+        .args(["mcp-config", "--name", "taut-work"])
+        .output()
+        .expect("run taut mcp-config --name");
+    let named_stdout = String::from_utf8_lossy(&named_out.stdout);
+    assert!(named_out.status.success(), "{named_stdout}");
+    let named_json = json::parse(&named_stdout).expect("valid named mcp-config json");
+    assert!(
+        named_json
+            .get("mcpServers")
+            .and_then(|m| m.get("taut-work"))
+            .is_some(),
+        "expected mcpServers.taut-work key: {named_stdout}"
+    );
+    assert!(named_stdout.contains("taut-work"), "{named_stdout}");
+
+    let both_out = Command::new(taut_bin())
+        .args(["status", "--name", "taut-work", "--sock", "/tmp/x.sock"])
+        .output()
+        .expect("run taut status with both flags");
+    assert!(!both_out.status.success());
+
     let _ = fs::remove_dir_all(&root);
 }

@@ -13,7 +13,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use taut::canvas::Canvas;
-use taut::control::{default_socket_path, pull_external, send_command};
+use taut::control::{default_socket_path, named_socket_path, pull_external, send_command};
 use taut::diff::diff_canvases;
 use taut::freezer::SignalGroupController;
 use taut::json::{self, JsonValue, escape_json_str};
@@ -22,7 +22,7 @@ use taut::verify::{VerifyOptions, verify_canvas};
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let sock_path = resolve_sock_path(&args[1..]);
+    let sock_path = resolve_sock_path(&args[1..])?;
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -101,21 +101,26 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn resolve_sock_path(args: &[String]) -> PathBuf {
+fn resolve_sock_path(args: &[String]) -> io::Result<PathBuf> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--sock"
             && let Some(p) = iter.next()
         {
-            return PathBuf::from(p);
+            return Ok(PathBuf::from(p));
+        }
+        if arg == "--name"
+            && let Some(name) = iter.next()
+        {
+            return named_socket_path(name);
         }
     }
     if let Ok(env_sock) = std::env::var("TAUT_SOCK")
         && !env_sock.trim().is_empty()
     {
-        return PathBuf::from(env_sock);
+        return Ok(PathBuf::from(env_sock));
     }
-    default_socket_path()
+    Ok(default_socket_path())
 }
 
 fn req_str<'a>(args: Option<&'a JsonValue>, key: &str) -> Result<&'a str, String> {

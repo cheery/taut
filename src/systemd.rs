@@ -163,10 +163,20 @@ pub fn default_state_root(service_name: &str) -> io::Result<PathBuf> {
 
 /// Render a valid JSON snippet for configuring `taut_mcp` in MCP-compatible AI clients.
 pub fn render_mcp_config_json(taut_mcp_bin: &Path, sock_path: &Path) -> String {
+    render_mcp_config_json_named("taut", taut_mcp_bin, sock_path)
+}
+
+/// Render a valid JSON snippet for configuring a named `taut_mcp` server instance.
+pub fn render_mcp_config_json_named(
+    server_name: &str,
+    taut_mcp_bin: &Path,
+    sock_path: &Path,
+) -> String {
+    let name_json = escape_json_str(server_name);
     let bin_json = escape_json_str(&taut_mcp_bin.display().to_string());
     let sock_json = escape_json_str(&sock_path.display().to_string());
     format!(
-        "{{\n  \"mcpServers\": {{\n    \"taut\": {{\n      \"command\": {bin_json},\n      \"args\": [\"--sock\", {sock_json}]\n    }}\n  }}\n}}"
+        "{{\n  \"mcpServers\": {{\n    {name_json}: {{\n      \"command\": {bin_json},\n      \"args\": [\"--sock\", {sock_json}]\n    }}\n  }}\n}}"
     )
 }
 

@@ -17,15 +17,33 @@ use crate::client::CapabilityHandle;
 use crate::linux;
 use crate::supervisor::SupervisorEvent;
 
-/// Default rootless control socket path (`$XDG_RUNTIME_DIR/taut.sock` or `/tmp/taut-<uid>.sock`).
-pub fn default_socket_path() -> PathBuf {
+/// Resolve the rootless control socket path for a named Taut instance (`$XDG_RUNTIME_DIR/<name>.sock`
+/// or `/tmp/<name>-<uid>.sock`), matching `systemd --user` `%t/<name>.sock`.
+pub fn named_socket_path(name: &str) -> io::Result<PathBuf> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid instance name '{name}' (expected ASCII alphanumeric, '-', or '_')"
+            ),
+        ));
+    }
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         let p = PathBuf::from(dir);
         if p.is_dir() {
-            return p.join("taut.sock");
+            return Ok(p.join(format!("{name}.sock")));
         }
     }
-    std::env::temp_dir().join(format!("taut-{}.sock", linux::current_uid()))
+    Ok(std::env::temp_dir().join(format!("{name}-{}.sock", linux::current_uid())))
+}
+
+/// Default rootless control socket path (`$XDG_RUNTIME_DIR/taut.sock` or `/tmp/taut-<uid>.sock`).
+pub fn default_socket_path() -> PathBuf {
+    named_socket_path("taut").expect("valid default instance name")
 }
 
 /// Format a single `SupervisorEvent` as a concise plain-text card.
@@ -379,4 +397,23 @@ pub fn pull_external(sock_path: &Path, node: &str) -> io::Result<CapabilityHandl
     let lease_fd = fds.pop().unwrap();
     let data_fd = fds.pop().unwrap();
     Ok(CapabilityHandle::new(data_fd, lease_fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_socket_path_matches_systemd_convention_and_rejects_traversal() {
+        let p = named_socket_path("taut-myapp").expect("valid named socket");
+        let file = p.file_name().and_then(|s| s.to_str()).unwrap();
+        assert!(
+            file == "taut-myapp.sock" || file.starts_with("taut-myapp-"),
+            "unexpected socket filename: {file}"
+        );
+        assert!(named_socket_path("").is_err());
+        assert!(named_socket_path("../escape").is_err());
+        assert!(named_socket_path("a/b").is_err());
+        assert!(named_socket_path("has space").is_err());
+    }
 }

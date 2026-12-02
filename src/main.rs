@@ -9,7 +9,10 @@ use taut::bundle::{
     resolve_bundle_ref, sign_bundle_tar, verify_bundle_dir, verify_bundle_tar_signature,
 };
 use taut::canvas::{Canvas, ResourceLimits, parse_byte_size};
-use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_card, send_command};
+use taut::control::{
+    default_socket_path, named_socket_path, open_watch, pull_external, recv_watch_card,
+    send_command,
+};
 use taut::diff::diff_canvases;
 use taut::doctor::{AddNodeOptions, NodeEntrySource, add_node_to_canvas, run_doctor};
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
@@ -19,7 +22,7 @@ use taut::replay::{ReplayAction, ReplayOptions, parse_react_spec, replay_from_jo
 use taut::sha256;
 use taut::supervisor::Supervisor;
 use taut::systemd::{
-    SystemdUnitConfig, default_state_root, default_user_unit_dir, render_mcp_config_json,
+    SystemdUnitConfig, default_state_root, default_user_unit_dir, render_mcp_config_json_named,
     uninstall_unit,
 };
 use taut::top::run_top;
@@ -87,11 +90,9 @@ fn main() -> io::Result<()> {
             let canvas_path = require_arg(
                 &args,
                 2,
-                "taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>] [--max-pinned <n>]",
+                "taut daemon <canvas_file> [--name <unit> | --sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>] [--max-pinned <n>]",
             )?;
-            let sock_path = parse_flag(&args[3..], "--sock")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_socket_path);
+            let sock_path = sock_from_args(&args[3..])?;
             let cgroup_arg = parse_flag(&args[3..], "--cgroup-root").map(PathBuf::from);
             let log_arg = parse_flag(&args[3..], "--log").map(PathBuf::from);
             let snap_arg = parse_flag(&args[3..], "--snapshots").map(PathBuf::from);
@@ -210,7 +211,7 @@ fn main() -> io::Result<()> {
                 let mut canvas_path: Option<&str> = None;
                 let mut i = 0;
                 while i < sub.len() {
-                    if sub[i] == "--sock" {
+                    if sub[i] == "--sock" || sub[i] == "--name" {
                         i += 2;
                         continue;
                     }
@@ -280,7 +281,7 @@ fn main() -> io::Result<()> {
             run_simple_cmd(&args[3..], &format!("TX_ROLLBACK {target}"))
         }
         Some("watch") => {
-            let sock = sock_from_args(&args[2..]);
+            let sock = sock_from_args(&args[2..])?;
             let fd = open_watch(&sock)?;
             while let Some(card) = recv_watch_card(&fd)? {
                 println!("{card}\n");
@@ -289,7 +290,7 @@ fn main() -> io::Result<()> {
         }
         Some("top") => {
             let flags = &args[2..];
-            let sock = sock_from_args(flags);
+            let sock = sock_from_args(flags)?;
             let once = flags.iter().any(|a| a == "--once");
             let no_color = once
                 || flags.iter().any(|a| a == "--no-color")
@@ -309,9 +310,9 @@ fn main() -> io::Result<()> {
             run_top(&sock, once, interval, !no_color)
         }
         Some("call") => {
-            let node = require_arg(&args, 2, "taut call <node> <card> [--sock <path>]")?;
-            let payload = require_arg(&args, 3, "taut call <node> <card> [--sock <path>]")?;
-            let sock = sock_from_args(&args[4..]);
+            let node = require_arg(&args, 2, "taut call <node> <card> [--name <unit> | --sock <path>]")?;
+            let payload = require_arg(&args, 3, "taut call <node> <card> [--name <unit> | --sock <path>]")?;
+            let sock = sock_from_args(&args[4..])?;
             let handle = pull_external(&sock, node)?;
             handle.send_card(payload)?;
             match handle.recv_card()? {
@@ -425,15 +426,17 @@ fn main() -> io::Result<()> {
         Some("bundles") => run_bundle_list(&args[2..]),
         Some("bundle-verify") => run_bundle_verify(&args[2..]),
         Some("mcp-config") => {
-            let sock = sock_from_args(&args[2..]);
-            let mcp_bin = match parse_flag(&args[2..], "--bin") {
+            let flags = &args[2..];
+            let sock = sock_from_args(flags)?;
+            let server_name = parse_flag(flags, "--name").unwrap_or("taut");
+            let mcp_bin = match parse_flag(flags, "--bin") {
                 Some(p) => PathBuf::from(p),
                 None => {
                     let exe = std::env::current_exe()?;
                     exe.with_file_name("taut_mcp")
                 }
             };
-            println!("{}", render_mcp_config_json(&mcp_bin, &sock));
+            println!("{}", render_mcp_config_json_named(server_name, &mcp_bin, &sock));
             Ok(())
         }
         _ => {
@@ -444,7 +447,7 @@ fn main() -> io::Result<()> {
 }
 
 fn run_simple_cmd(flag_args: &[String], cmd: &str) -> io::Result<()> {
-    let sock = sock_from_args(flag_args);
+    let sock = sock_from_args(flag_args)?;
     let reply = send_command(&sock, cmd)?;
     println!("{reply}");
     if reply.starts_with("ERR ") {
@@ -457,18 +460,18 @@ fn print_usage() {
     eprintln!("Taut — Rootless Pull-Based Canvas Supervisor");
     eprintln!("Usage:");
     eprintln!("  taut init [path] [--name <name>] [--force]");
-    eprintln!("  taut doctor [--sock <path>] [--store <dir>]");
+    eprintln!("  taut doctor [--name <unit> | --sock <path>] [--store <dir>]");
     eprintln!("  taut add <canvas_file> <node_name> (--exec <cmd> | --bundle <ref> | --cmd <cmd>) [--state-dir <dir>] [--snapshot-exclude <list>] [--verify-card <c>] [--verify-expect <e>] [--dry-run] [--no-verify]");
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut verify <canvas_file> [--node <name>] [--timeout-ms <ms>] [--cgroup-root <dir>]");
-    eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>]");
-    eprintln!("  taut status | graph | inspect <node> | top [--once] | faults | session | checkpoint | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
-    eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--dry-run] | reload --undo [--sock <path>]");
-    eprintln!("  taut diff <canvas_file> [--sock <path>] | taut diff <old_canvas> <new_canvas>");
-    eprintln!("  taut reviews | review <id> | propose-reload <canvas> [--summary <txt>] | propose-decision <sum> <detail> | approve <id> [--note <txt>] | reject <id> [reason] [--sock <path>]");
-    eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
-    eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
-    eprintln!("  taut journal <log_file> | hash <binary> | mcp-config [--sock <path>]");
+    eprintln!("  taut daemon <canvas_file> [--name <unit> | --sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>]");
+    eprintln!("  taut status | graph | inspect <node> | top [--once] | faults | session | checkpoint | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--name <unit> | --sock <path>]");
+    eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--dry-run] | reload --undo [--name <unit> | --sock <path>]");
+    eprintln!("  taut diff <canvas_file> [--name <unit> | --sock <path>] | taut diff <old_canvas> <new_canvas>");
+    eprintln!("  taut reviews | review <id> | propose-reload <canvas> [--summary <txt>] | propose-decision <sum> <detail> | approve <id> [--note <txt>] | reject <id> [reason] [--name <unit> | --sock <path>]");
+    eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--name <unit> | --sock <path>]");
+    eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--name <unit> | --sock <path>]");
+    eprintln!("  taut journal <log_file> | hash <binary> | mcp-config [--name <unit> | --sock <path>]");
     eprintln!("  taut pack <binary> --name <name> [--store <dir>] [--args <str>] [--lib <so>]* [--asset <file>]* [--bundle-libs] [--verify-card <card>] [--verify-expect <str>]");
     eprintln!("  taut bundle export <sha256:<hex>|dir> [--out <file.tar>] [--store <dir>] [--sign-key <ssh_key>] [--sig <file.sig>]");
     eprintln!("  taut bundle sign <file.tar> --key <ssh_key> [--sig <file.sig>]");
@@ -481,7 +484,11 @@ fn print_usage() {
 }
 
 fn run_doctor_cmd(args: &[String]) -> io::Result<()> {
-    let sock = parse_flag(args, "--sock").map(PathBuf::from);
+    let sock = if args.iter().any(|a| a == "--sock" || a == "--name") {
+        Some(sock_from_args(args)?)
+    } else {
+        None
+    };
     let store = parse_flag(args, "--store").map(PathBuf::from);
     let report = run_doctor(sock.as_deref(), store.as_deref());
     println!("{}", report.format_cards());
@@ -636,7 +643,7 @@ fn run_diff_cmd(args: &[String]) -> io::Result<()> {
     let mut positionals: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--sock" {
+        if args[i] == "--sock" || args[i] == "--name" {
             i += 2;
             continue;
         }
@@ -644,7 +651,7 @@ fn run_diff_cmd(args: &[String]) -> io::Result<()> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "unknown flag '{}' (usage: taut diff <canvas_file> [--sock <path>] | taut diff <old_canvas> <new_canvas>)",
+                    "unknown flag '{}' (usage: taut diff <canvas_file> [--name <unit> | --sock <path>] | taut diff <old_canvas> <new_canvas>)",
                     args[i]
                 ),
             ));
@@ -1233,10 +1240,28 @@ fn require_arg<'a>(args: &'a [String], idx: usize, usage: &str) -> io::Result<&'
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("usage: {usage}")))
 }
 
-fn sock_from_args(args: &[String]) -> PathBuf {
-    parse_flag(args, "--sock")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_socket_path)
+fn sock_from_args(args: &[String]) -> io::Result<PathBuf> {
+    let has_sock = args.iter().any(|a| a == "--sock");
+    let has_name = args.iter().any(|a| a == "--name");
+    if has_sock && has_name {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot combine --sock and --name; specify only one",
+        ));
+    }
+    if has_sock {
+        let p = parse_flag(args, "--sock").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "--sock requires a path argument")
+        })?;
+        return Ok(PathBuf::from(p));
+    }
+    if has_name {
+        let name = parse_flag(args, "--name").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "--name requires an instance name")
+        })?;
+        return named_socket_path(name);
+    }
+    Ok(default_socket_path())
 }
 
 fn parse_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

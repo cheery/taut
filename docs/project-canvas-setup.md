@@ -134,7 +134,11 @@ Create a workspace-local Antigravity plugin inside `<PROJECT>` so **only `agy` s
 }
 ```
 
-**`<PROJECT>/.agents/plugins/taut-<NAME>/mcp_config.json`** (replace `<UID>` with `id -u`, e.g. `1000`):
+**`<PROJECT>/.agents/plugins/taut-<NAME>/mcp_config.json`** (generate directly with `taut mcp-config --name taut-<NAME>`):
+```bash
+taut mcp-config --name taut-<NAME> > <PROJECT>/.agents/plugins/taut-<NAME>/mcp_config.json
+```
+Which produces:
 ```json
 {
   "mcpServers": {
@@ -179,11 +183,11 @@ taut service install ~/.config/taut/<NAME>.canvas --name taut-<NAME> --enable
 When `agy` proposes a future change to `<PROJECT>/app.canvas`:
 ```bash
 # Review plain-language permission changes against the running daemon:
-taut diff <PROJECT>/app.canvas --sock /run/user/<UID>/taut-<NAME>.sock
+taut diff <PROJECT>/app.canvas --name taut-<NAME>
 
 # If approved, update the external copy and reload:
 cp <PROJECT>/app.canvas ~/.config/taut/<NAME>.canvas
-taut reload ~/.config/taut/<NAME>.canvas --sock /run/user/<UID>/taut-<NAME>.sock
+taut reload ~/.config/taut/<NAME>.canvas --name taut-<NAME>
 ```
 
 Even across reboots or service crashes, `systemd --user` only ever loads your explicitly copied `~/.config/taut/<NAME>.canvas`.
@@ -194,7 +198,8 @@ Even across reboots or service crashes, `systemd --user` only ever loads your ex
 
 Restart `agy` inside `<PROJECT>` to pick up `.agents/plugins/taut-<NAME>/`, then:
 
-- **Watch live:** `taut top --sock /run/user/<UID>/taut-<NAME>.sock`
+- **Watch live:** `taut top --name taut-<NAME>`
+- **Inspect or check reviews:** `taut status --name taut-<NAME>`, `taut reviews --name taut-<NAME>`
 - **Start the full stack from `agy`:** `taut_pin("api")` and `taut_pin("web")` (or `taut_call("web", "STATUS")`)
 - **Check server logs from `agy`:** `taut_logs("api")`, `taut_logs("web")`, `taut_faults()`
 - **Run tests safely from `agy`:** `taut_step("test", "<PROJECT>/.venv/bin/pytest <PROJECT>")`
