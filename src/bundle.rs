@@ -20,13 +20,14 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sha256::{resolve_executable, sha256_bytes, sha256_file};
 
 pub const TAUT_STORE_ENV: &str = "TAUT_STORE";
 pub const TAUT_BUNDLE_DIR_ENV: &str = "TAUT_BUNDLE_DIR";
+pub const TAUT_BUNDLE_SIG_NAMESPACE: &str = "taut-bundle";
 pub const DEFAULT_MAX_TAR_ENTRIES: usize = 1024;
 pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
@@ -270,6 +271,20 @@ pub struct ExportedBundle {
     pub archive_path: PathBuf,
     pub archive_bytes: u64,
     pub archive_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSignature {
+    pub principal: String,
+    pub sig_path: PathBuf,
+    pub detail: String,
+}
+
+/// Default detached OpenSSH signature sidecar path (`<archive>.sig`).
+pub fn default_sig_path(archive_path: &Path) -> PathBuf {
+    let mut os = archive_path.as_os_str().to_os_string();
+    os.push(".sig");
+    PathBuf::from(os)
 }
 
 /// Default content-addressed bundle store (`$TAUT_STORE`, `$XDG_DATA_HOME/taut/store`,
@@ -656,6 +671,230 @@ pub fn export_bundle_tar(
         archive_path: out_path.to_path_buf(),
         archive_bytes,
         archive_sha256,
+    })
+}
+
+/// Sign a portable `.taut.tar` bundle archive using OpenSSH `ssh-keygen -Y sign` in the
+/// dedicated `taut-bundle` namespace (zero hand-rolled cryptography).
+///
+/// Writes a detached standard OpenSSH `SSHSIG` file atomically to `sig_out` (or `<archive>.sig`).
+pub fn sign_bundle_tar(
+    archive_path: &Path,
+    key_path: &Path,
+    sig_out: Option<&Path>,
+) -> io::Result<PathBuf> {
+    if !archive_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("bundle archive not found: '{}'", archive_path.display()),
+        ));
+    }
+    if !key_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("SSH signing key not found: '{}'", key_path.display()),
+        ));
+    }
+
+    let target_sig = sig_out
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_sig_path(archive_path));
+
+    let input = File::open(archive_path)?;
+    let out = Command::new("ssh-keygen")
+        .args([
+            "-Y",
+            "sign",
+            "-f",
+            &key_path.to_string_lossy(),
+            "-n",
+            TAUT_BUNDLE_SIG_NAMESPACE,
+        ])
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to invoke ssh-keygen for signing: {e}"),
+            )
+        })?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(io::Error::other(format!(
+            "ssh-keygen -Y sign failed ({}): {stderr}",
+            out.status
+        )));
+    }
+    if !out.stdout.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ssh-keygen produced unexpected signature output",
+        ));
+    }
+
+    if let Some(parent) = target_sig.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp-{}-{nonce}",
+        target_sig
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bundle.sig"),
+        std::process::id()
+    );
+    let tmp_path = target_sig
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    fs::write(&tmp_path, &out.stdout)?;
+    if let Err(e) = fs::rename(&tmp_path, &target_sig) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(target_sig)
+}
+
+/// Cryptographically verify a detached OpenSSH signature (`ssh-keygen -Y verify`) over a `.taut.tar`
+/// archive against an OpenSSH `allowed_signers` file in the `taut-bundle` namespace.
+///
+/// If `expected_signer` is `None`, automatically resolves the matching trusted principal via
+/// `ssh-keygen -Y find-principals` before verifying.
+pub fn verify_bundle_tar_signature(
+    archive_path: &Path,
+    sig_path: &Path,
+    allowed_signers: &Path,
+    expected_signer: Option<&str>,
+) -> io::Result<VerifiedSignature> {
+    if !archive_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("bundle archive not found: '{}'", archive_path.display()),
+        ));
+    }
+    if !sig_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("bundle signature file not found: '{}'", sig_path.display()),
+        ));
+    }
+    if !allowed_signers.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "allowed_signers file not found: '{}'",
+                allowed_signers.display()
+            ),
+        ));
+    }
+
+    let principal = match expected_signer {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            let find_out = Command::new("ssh-keygen")
+                .args([
+                    "-Y",
+                    "find-principals",
+                    "-s",
+                    &sig_path.to_string_lossy(),
+                    "-f",
+                    &allowed_signers.to_string_lossy(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to invoke ssh-keygen find-principals: {e}"),
+                    )
+                })?;
+            if !find_out.status.success() {
+                let stderr = String::from_utf8_lossy(&find_out.stderr).trim().to_string();
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "bundle signer is not trusted by '{}': {stderr}",
+                        allowed_signers.display()
+                    ),
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&find_out.stdout);
+            stdout
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "no trusted principal in '{}' matched signature '{}'",
+                            allowed_signers.display(),
+                            sig_path.display()
+                        ),
+                    )
+                })?
+        }
+    };
+
+    let input = File::open(archive_path)?;
+    let verify_out = Command::new("ssh-keygen")
+        .args([
+            "-Y",
+            "verify",
+            "-f",
+            &allowed_signers.to_string_lossy(),
+            "-I",
+            &principal,
+            "-n",
+            TAUT_BUNDLE_SIG_NAMESPACE,
+            "-s",
+            &sig_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to invoke ssh-keygen verify: {e}"),
+            )
+        })?;
+
+    if !verify_out.status.success() {
+        let stderr = String::from_utf8_lossy(&verify_out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&verify_out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("bundle OpenSSH signature verification failed for '{principal}': {detail}"),
+        ));
+    }
+
+    let detail = String::from_utf8_lossy(&verify_out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("Good signature")
+        .trim()
+        .to_string();
+
+    Ok(VerifiedSignature {
+        principal,
+        sig_path: sig_path.to_path_buf(),
+        detail,
     })
 }
 

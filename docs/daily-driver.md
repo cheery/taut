@@ -110,15 +110,26 @@ taut call my-repo "cargo test"
 taut tx-rollback my-repo                       # reverts tracked source files; target/ and .git/ stay untouched
 ```
 
-### Portable Single-File Bundles
+### Portable Single-File Bundles (with Optional OpenSSH Signing)
 
 Move verified tools between Linux machines without central servers or lock-in:
 
 ```bash
 taut pack /path/to/tool --name my-tool --verify-card "ping" --verify-expect "pong"
-taut bundle export sha256:<digest> --out my-tool.taut.tar
-# On another Linux machine:
-taut bundle import my-tool.taut.tar --expect sha256:<digest>
+taut bundle export sha256:<digest> --out my-tool.taut.tar --sign-key ~/.ssh/id_ed25519
+# On another Linux machine (verifies OpenSSH signature before unpacking any tar bytes):
+taut bundle import my-tool.taut.tar --allowed-signers ~/.config/taut/allowed_signers
+```
+
+### Human-in-the-Loop Kanban Review Queue
+
+When an AI agent proposes a `.canvas` reload or decision via MCP (`taut_propose_reload` / `taut_propose_decision`), the Canvas keeps running without halting:
+
+```bash
+taut reviews                                   # list pending proposals
+taut review 1                                  # inspect plain-English permissions & risk warnings
+taut approve 1                                 # applies the exact TOCTOU-safe reviewed snapshot (with --undo available)
+taut reject 2 "keep tool offline"              # reject with clear feedback visible back to the AI
 ```
 
 ---

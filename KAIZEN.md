@@ -277,3 +277,10 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - **Human-only approval boundary**: [`taut_mcp`](src/bin/taut_mcp.rs) exposes `taut_propose_reload`, `taut_propose_decision`, and `taut_reviews` (now 28 tools) while strictly withholding `approve`/`reject` alongside `andon-clear`.
 - **Scope Kaizen**: Dropped persistent daemon reload history as unnecessary *muda* (`.canvas` files live in git), and queued **P6.5 OpenSSH-signed bundles (`ssh-keygen -Y`)** next.
 - **Test suite**: 74/74 passing (35 unit + 39 real-process integration tests including [`tests/p6_4_kanban_review_gate.rs`](tests/p6_4_kanban_review_gate.rs)), 0 external crates, 0 compiler warnings.
+
+## 2026-12-02 — Session 3 (cont.): P6.5 Verified — Phase 6 Complete (OpenSSH-Signed Portable Bundles)
+
+- **What we built in P6.5**:
+  - **OpenSSH `SSHSIG` bundle signing & verification ([`src/bundle.rs`](src/bundle.rs))**: Delegated signing (`ssh-keygen -Y sign` via stdin->stdout + atomic temp-file rename) and verification (`ssh-keygen -Y find-principals` + `-Y verify`) in dedicated namespace `taut-bundle` (`<archive>.sig` sidecars), achieving full asymmetric trust with zero hand-rolled cryptography and zero external crates.
+  - **Pre-extraction CLI gating ([`src/main.rs`](src/main.rs))**: Added `taut bundle sign`, `taut bundle verify-sig`, `--sign-key` on `taut bundle export`, and `--allowed-signers`/`--sig`/`--signer` on `taut bundle import` verifying signatures BEFORE reading or unpacking any `.tar` bytes (zero store residue on untrusted/tampered/wrong-namespace archives).
+- **Phase 6 milestone**: All 5 Phase 6 slices (`P6.1` Fast Real-Repo Snapshots `snapshot_exclude` + hardlink deduplication, `P6.2` `taut doctor` & Poka-Yoke `taut add`, `P6.3` Reusable Starter Kits & Daily-Driver Guide, `P6.4` Human-in-the-Loop Kanban Approval/Review Gate + `docs/control-protocol.md`, `P6.5` OpenSSH-Signed Portable Bundles) completed — **75/75 tests passing** (35 unit + 40 real-process integration tests including [`tests/p6_5_openssh_signed_bundles.rs`](tests/p6_5_openssh_signed_bundles.rs)), **0 external crates**, **0 compiler warnings**.

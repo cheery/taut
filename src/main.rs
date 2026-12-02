@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use taut::bundle::{
-    ImportLimits, PackOptions, default_store_dir, export_bundle_tar, import_bundle_tar_with_limits,
-    list_bundles, load_bundle_manifest, pack_bundle, resolve_bundle_ref, verify_bundle_dir,
+    ImportLimits, PackOptions, default_sig_path, default_store_dir, export_bundle_tar,
+    import_bundle_tar_with_limits, list_bundles, load_bundle_manifest, pack_bundle,
+    resolve_bundle_ref, sign_bundle_tar, verify_bundle_dir, verify_bundle_tar_signature,
 };
 use taut::canvas::{Canvas, ResourceLimits, parse_byte_size};
 use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_card, send_command};
@@ -469,8 +470,10 @@ fn print_usage() {
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
     eprintln!("  taut journal <log_file> | hash <binary> | mcp-config [--sock <path>]");
     eprintln!("  taut pack <binary> --name <name> [--store <dir>] [--args <str>] [--lib <so>]* [--asset <file>]* [--bundle-libs] [--verify-card <card>] [--verify-expect <str>]");
-    eprintln!("  taut bundle export <sha256:<hex>|dir> [--out <file.tar>] [--store <dir>]");
-    eprintln!("  taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>] [--max-bytes <size>]");
+    eprintln!("  taut bundle export <sha256:<hex>|dir> [--out <file.tar>] [--store <dir>] [--sign-key <ssh_key>] [--sig <file.sig>]");
+    eprintln!("  taut bundle sign <file.tar> --key <ssh_key> [--sig <file.sig>]");
+    eprintln!("  taut bundle verify-sig <file.tar> --allowed-signers <file> [--sig <file.sig>] [--signer <id>]");
+    eprintln!("  taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>] [--allowed-signers <file>] [--sig <file.sig>] [--signer <id>] [--max-bytes <size>]");
     eprintln!("  taut bundles [--store <dir>] | bundle-verify <sha256:<hex>|dir> [--store <dir>]");
     eprintln!("  taut service render|install <canvas_file> [--name <unit>] [--unit-dir <dir>] [--state-dir <dir>] [--sock <path>] [--enable]");
     eprintln!("  taut service uninstall [--name <unit>] [--unit-dir <dir>]");
@@ -815,17 +818,25 @@ verify_expect: hello
 }
 
 fn run_bundle_cmd(args: &[String]) -> io::Result<()> {
-    let usage = "taut bundle <export|import|list|verify> ...";
+    let usage = "taut bundle <export|sign|verify-sig|import|list|verify> ...";
     match args.first().map(String::as_str) {
         Some("export") => {
             let target = args.get(1).map(String::as_str).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "usage: taut bundle export <sha256:<hex>|dir> [--out <file.tar>] [--store <dir>]",
+                    "usage: taut bundle export <sha256:<hex>|dir> [--out <file.tar>] [--store <dir>] [--sign-key <ssh_key>] [--sig <file.sig>]",
                 )
             })?;
             let flags = &args[2..];
             let store = parse_flag(flags, "--store").map(PathBuf::from);
+            let sign_key = parse_flag(flags, "--sign-key").map(PathBuf::from);
+            let sig_out = parse_flag(flags, "--sig").map(PathBuf::from);
+            if sig_out.is_some() && sign_key.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--sig requires --sign-key <ssh_key>",
+                ));
+            }
             let (dir, expected) = resolve_bundle_ref(target, store.as_deref())?;
             let out_path = match parse_flag(flags, "--out") {
                 Some(p) => PathBuf::from(p),
@@ -836,22 +847,90 @@ fn run_bundle_cmd(args: &[String]) -> io::Result<()> {
                 }
             };
             let exported = export_bundle_tar(&dir, expected.as_deref(), &out_path)?;
+            let mut out_lines = vec![
+                "bundle_export: ok".to_string(),
+                format!("name: {}", exported.manifest.name),
+                format!("bundle: sha256:{}", exported.manifest.bundle_sha256),
+                format!("archive: {}", exported.archive_path.display()),
+                format!("archive_bytes: {}", exported.archive_bytes),
+                format!("archive_sha256: {}", exported.archive_sha256),
+                format!("files: {}", exported.manifest.files.len()),
+            ];
+            if let Some(ref key) = sign_key {
+                let sig_path = sign_bundle_tar(&exported.archive_path, key, sig_out.as_deref())?;
+                out_lines.push(format!("signature: {}", sig_path.display()));
+            }
+            println!("{}", out_lines.join("\n"));
+            Ok(())
+        }
+        Some("sign") => {
+            let archive = args.get(1).map(PathBuf::from).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: taut bundle sign <file.tar> --key <ssh_key> [--sig <file.sig>]",
+                )
+            })?;
+            let flags = &args[2..];
+            let key = parse_flag(flags, "--key").map(PathBuf::from).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "missing required --key <ssh_key> (usage: taut bundle sign <file.tar> --key <ssh_key> [--sig <file.sig>])",
+                )
+            })?;
+            let sig_out = parse_flag(flags, "--sig").map(PathBuf::from);
+            let sig_path = sign_bundle_tar(&archive, &key, sig_out.as_deref())?;
             println!(
-                "bundle_export: ok\nname: {}\nbundle: sha256:{}\narchive: {}\narchive_bytes: {}\narchive_sha256: {}\nfiles: {}",
-                exported.manifest.name,
-                exported.manifest.bundle_sha256,
-                exported.archive_path.display(),
-                exported.archive_bytes,
-                exported.archive_sha256,
-                exported.manifest.files.len()
+                "bundle_sign: ok\narchive: {}\nsignature: {}\nnamespace: taut-bundle",
+                archive.display(),
+                sig_path.display()
             );
             Ok(())
+        }
+        Some("verify-sig") => {
+            let archive = args.get(1).map(PathBuf::from).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: taut bundle verify-sig <file.tar> --allowed-signers <file> [--sig <file.sig>] [--signer <id>]",
+                )
+            })?;
+            let flags = &args[2..];
+            let allowed = parse_flag(flags, "--allowed-signers")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "missing required --allowed-signers <file>",
+                    )
+                })?;
+            let sig_path = parse_flag(flags, "--sig")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_sig_path(&archive));
+            let expected_signer = parse_flag(flags, "--signer");
+            match verify_bundle_tar_signature(&archive, &sig_path, &allowed, expected_signer) {
+                Ok(v) => {
+                    println!(
+                        "bundle_sig_verify: pass\narchive: {}\nsignature: {}\nsigner: {}\ndetail: {}",
+                        archive.display(),
+                        v.sig_path.display(),
+                        v.principal,
+                        v.detail
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    println!(
+                        "bundle_sig_verify: fail\narchive: {}\nerror: {e}",
+                        archive.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
         }
         Some("import") => {
             let archive = args.get(1).map(PathBuf::from).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "usage: taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>] [--max-bytes <size>]",
+                    "usage: taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>] [--allowed-signers <file>] [--sig <file.sig>] [--signer <id>] [--max-bytes <size>]",
                 )
             })?;
             let flags = &args[2..];
@@ -860,22 +939,46 @@ fn run_bundle_cmd(args: &[String]) -> io::Result<()> {
                 None => default_store_dir()?,
             };
             let expected = parse_flag(flags, "--expect");
+            let allowed_signers = parse_flag(flags, "--allowed-signers").map(PathBuf::from);
+            let sig_override = parse_flag(flags, "--sig").map(PathBuf::from);
+            let expected_signer = parse_flag(flags, "--signer");
+
+            if (sig_override.is_some() || expected_signer.is_some()) && allowed_signers.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--sig and --signer require --allowed-signers <file>",
+                ));
+            }
+
+            // Verify OpenSSH signature BEFORE parsing or extracting any tar bytes.
+            let verified_signer = if let Some(ref allowed) = allowed_signers {
+                let sig_path = sig_override.unwrap_or_else(|| default_sig_path(&archive));
+                let v = verify_bundle_tar_signature(&archive, &sig_path, allowed, expected_signer)?;
+                Some(v.principal)
+            } else {
+                None
+            };
+
             let mut limits = ImportLimits::default();
             if let Some(max_str) = parse_flag(flags, "--max-bytes") {
                 limits.max_total_bytes = parse_byte_size(max_str)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             }
             let imported = import_bundle_tar_with_limits(&archive, &store, expected, limits)?;
-            println!(
-                "bundle_import: ok\nname: {}\nbundle: sha256:{}\nentry: {}\nfiles: {}\nbytes: {}\ndeduplicated: {}\npath: {}",
-                imported.manifest.name,
-                imported.manifest.bundle_sha256,
-                imported.manifest.entry,
-                imported.manifest.files.len(),
-                imported.total_bytes,
-                imported.deduplicated,
-                imported.dir.display()
-            );
+            let mut out_lines = vec![
+                "bundle_import: ok".to_string(),
+                format!("name: {}", imported.manifest.name),
+                format!("bundle: sha256:{}", imported.manifest.bundle_sha256),
+                format!("entry: {}", imported.manifest.entry),
+                format!("files: {}", imported.manifest.files.len()),
+                format!("bytes: {}", imported.total_bytes),
+                format!("deduplicated: {}", imported.deduplicated),
+                format!("path: {}", imported.dir.display()),
+            ];
+            if let Some(signer) = verified_signer {
+                out_lines.push(format!("signed_by: {signer}"));
+            }
+            println!("{}", out_lines.join("\n"));
             Ok(())
         }
         Some("list") => run_bundle_list(&args[1..]),

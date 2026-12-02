@@ -12,17 +12,19 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — ready to pull P6.5.)*
+*(Empty — Phases 1–6 complete!)*
 
 ---
 
 ## Ready (Next Pull)
 
-- [ ] **P6.5 — OpenSSH-Signed Portable Bundles (`ssh-keygen -Y`)**: Sign and verify `.taut.tar` bundles using standard Linux OpenSSH keys (`taut bundle sign` / `taut bundle import --allowed-signers <file>`) with zero hand-rolled cryptography.
+*(Empty — ready for live daily-driver usage and separate UI project integration over [`docs/control-protocol.md`](docs/control-protocol.md).)*
 
 ---
 
 ## Done (Verified)
+
+- [x] **P6.5 — OpenSSH-Signed Portable Bundles (`ssh-keygen -Y`)**: Added detached OpenSSH `SSHSIG` bundle signing & verification in the dedicated `taut-bundle` namespace ([`src/bundle.rs`](src/bundle.rs): `sign_bundle_tar`, `verify_bundle_tar_signature`, `default_sig_path`) with automatic trusted principal resolution (`ssh-keygen -Y find-principals`) and zero hand-rolled cryptography; wired `taut bundle sign`, `taut bundle verify-sig`, `--sign-key` on `taut bundle export`, and pre-extraction `--allowed-signers`/`--sig`/`--signer` verification on `taut bundle import` in [`src/main.rs`](src/main.rs). Verified 75/75 tests including [`tests/p6_5_openssh_signed_bundles.rs`](tests/p6_5_openssh_signed_bundles.rs) (rejecting untrusted keys, `-n git` namespace replay, wrong `--signer` pins, and tampered archives with zero store residue).
 
 - [x] **P6.4 — Human-in-the-Loop Kanban Approval / Review Gate**: Added non-blocking supervisor Kanban review queue ([`src/supervisor/mod.rs`](src/supervisor/mod.rs), [`control_plane.rs`](src/supervisor/control_plane.rs): `REVIEWS`, `REVIEW <id>`, TOCTOU-safe `PROPOSE_RELOAD` capturing the validated `Canvas` snapshot + plain-language diff at proposal time, `PROPOSE_DECISION`, human-only `APPROVE`/`REJECT`, `ReviewProposed`/`ReviewResolved` events over `WATCH`/journal, `pending_reviews` in `STATUS` & `REVIEWS: N` badge in [`taut top`](src/top.rs)), CLI (`reviews`, `review`, `propose-reload`, `propose-decision`, `approve`, `reject`), MCP (`taut_reviews`, `taut_propose_reload`, `taut_propose_decision` — strictly withholding `approve`/`reject` from AI), and updated [`docs/control-protocol.md`](docs/control-protocol.md). Verified 74/74 tests including [`tests/p6_4_kanban_review_gate.rs`](tests/p6_4_kanban_review_gate.rs).
 

@@ -100,9 +100,9 @@ Every principle below is tracked honestly against **what is verified today** and
 
 - **Verified today**:
   - Declarative `.canvas` files fully describe nodes, ports, wires, Landlock bounds, resource budgets, and WIP limits.
-  - **Content-Addressed Taut Bundles** ([`src/bundle.rs`](../src/bundle.rs), `taut pack`, `taut bundle export|import|list|verify`, `bundle: sha256:<digest>`): compact, zero-lock-in `store/sha256-<merkle>/` directories and deterministic single-file POSIX `.tar` archives bundling executable, optional non-core `.so` libraries (`--bundle-libs`, auto-wired via `LD_LIBRARY_PATH` + Landlock `exec_paths`), read-only `share/` assets (`TAUT_BUNDLE_DIR`), and cryptographically bound manifest metadata — verified before import and `execve` with zero userns/AppArmor friction.
+  - **Content-Addressed Taut Bundles** ([`src/bundle.rs`](../src/bundle.rs), `taut pack`, `taut bundle export|sign|verify-sig|import|list|verify`, `bundle: sha256:<digest>`): compact, zero-lock-in `store/sha256-<merkle>/` directories and deterministic single-file POSIX `.tar` archives with anti-tar-bomb guards, cryptographically bound manifest metadata, and **OpenSSH `SSHSIG` signing/verification** (`ssh-keygen -Y`, namespace `taut-bundle`, `--allowed-signers`) — verified before extraction and `execve` with zero userns/AppArmor friction.
 - **Open goals**:
-  - Optional cryptographic signatures / trust rings when sharing bundles across untrusted networks.
+  - Optional peer-to-peer bundle fetch transport once multi-machine replication needs emerge.
 
 ## 12. Calm Computing & Energy Efficiency
 *Respect human attention and machine energy: zero background noise, zero runaway WIP.*
