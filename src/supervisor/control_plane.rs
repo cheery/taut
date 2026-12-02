@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 
 use crate::canvas::{Canvas, PortType, PullPolicy, SandboxMode, SeccompMode};
 use crate::control::format_event_card;
+use crate::diff::summarize_node_permissions;
 use crate::freezer::ProcessController;
 use crate::landlock::LandlockPolicy;
 use crate::linux;
@@ -316,6 +317,7 @@ impl<C: ProcessController> Supervisor<C> {
         lines.push(format!("sandbox: {sandbox_str}"));
         lines.push(format!("seccomp: {seccomp_str}"));
         lines.push(format!("allow_tcp: {}", spec.allow_tcp));
+        lines.push(format!("permissions: {}", summarize_node_permissions(spec)));
 
         let state_dir_str = spec
             .state_dir
@@ -663,6 +665,26 @@ impl<C: ProcessController> Supervisor<C> {
                 Ok(()) => format!("OK unpinned {node}"),
                 Err(e) => format!("ERR {e}"),
             }
+        } else if let Some(path) = cmd
+            .strip_prefix("DIFF ")
+            .or_else(|| cmd.strip_prefix("RELOAD_DRY_RUN "))
+        {
+            let path = path.trim();
+            match Canvas::from_file(path) {
+                Ok(next) => self.preview_reload(&next).format_cards(),
+                Err(e) => format!("ERR {e}"),
+            }
+        } else if cmd == "RELOAD_UNDO" {
+            match self.undo_reload() {
+                Ok(sum) => format!(
+                    "OK reload_undone\nadded: {}\nupdated: {}\nremoved: {}\nhistory_remaining: {}",
+                    sum.added,
+                    sum.updated,
+                    sum.removed,
+                    self.canvas_history_len()
+                ),
+                Err(e) => format!("ERR {e}"),
+            }
         } else if let Some(path) = cmd.strip_prefix("RELOAD ") {
             let path = path.trim();
             match Canvas::from_file(path)
@@ -670,8 +692,8 @@ impl<C: ProcessController> Supervisor<C> {
                 .and_then(|next| self.reload_canvas(next).map_err(|e| e.to_string()))
             {
                 Ok(sum) => format!(
-                    "OK reloaded\nadded: {}\nupdated: {}\nremoved: {}",
-                    sum.added, sum.updated, sum.removed
+                    "OK reloaded\nadded: {}\nupdated: {}\nremoved: {}\nescalations: {}\nundo_available: {}",
+                    sum.added, sum.updated, sum.removed, sum.escalations, sum.undo_available
                 ),
                 Err(e) => format!("ERR {e}"),
             }

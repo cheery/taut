@@ -12,19 +12,20 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — ready to pull P5.2.)*
+*(Empty — ready to pull P5.3.)*
 
 ---
 
 ## Ready (Next Pull)
 
-- [ ] **P5.2 — Safe Canvas Reload Preview, Plain-Language Capability Diff & One-Step Undo**: Add `taut reload --dry-run` / `taut diff` with plain-language permission/risk summaries (internet, host paths, pulls, sandbox weakening) plus supervisor previous-generation retention and `taut reload --undo` (`RELOAD_UNDO`).
 - [ ] **P5.3 — Single-File Portable Bundles (`taut bundle export` / `import`)**: Export/import content-addressed Taut bundles as plain verifiable `.tar` archives with full Merkle integrity verification.
 - [ ] **P5.4 — Calm Telemetry & Diagnostics Polish**: Surface per-node CPU time in `taut top` and `taut inspect`, and enrich `taut verify` failure diagnostics.
 
 ---
 
 ## Done (Verified)
+
+- [x] **P5.2 — Safe Canvas Reload Preview, Plain-Language Capability Diff & One-Step Undo**: Added [`src/diff.rs`](src/diff.rs) (`diff_canvases`, `summarize_node_permissions`, `[HIGH]`/`[WARN]` plain-language escalation warnings for `sandbox: off`, `seccomp` weakening, `allow_tcp`, host `rw_path`/`ro_path`, `pulls`, unpinned hashes, and raised budgets), `Supervisor::preview_reload`, bounded 16-generation `canvas_history` + `Supervisor::undo_reload`, stale-process confinement restart on runtime-spec change, retired-node Poka-Yoke blocking `PIN`/`PULL`, plain-language `permissions:` in `INSPECT`, `DIFF`/`RELOAD_DRY_RUN`/`RELOAD_UNDO` control commands, `taut diff` (live & offline 2-file), `taut reload --dry-run` / `--undo` CLI, and read-only `taut_diff` MCP tool. Verified 63/63 tests including [`tests/p5_2_safe_reload_diff_and_undo.rs`](tests/p5_2_safe_reload_diff_and_undo.rs).
 
 - [x] **P5.1 — Composable `.canvas` (`include:`), Smart `taut_shim` Resolution & `taut init`**: Added recursive [`Canvas::from_file`](src/canvas.rs) with relative & `~/` `include:` composition, include-cycle rejection, idempotent diamond includes, cross-file duplicate-node Poka-Yoke, and post-merge graph validation across CLI/`RELOAD`/`taut_mcp`; added sibling `taut_shim` resolution ([`resolve_sibling_binary`](src/canvas.rs)) plus beginner-friendly `exec:` shorthand; added `taut init [path] [--name <name>] [--force]` workspace scaffolder in [`src/main.rs`](src/main.rs); simplified [`examples/dev-workspace.canvas`](examples/dev-workspace.canvas) to showcase secure defaults with zero hardcoded build paths. Verified 60/60 tests including [`tests/p5_1_composable_canvas_and_init.rs`](tests/p5_1_composable_canvas_and_init.rs).
 

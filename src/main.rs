@@ -9,6 +9,7 @@ use taut::bundle::{
 };
 use taut::canvas::{Canvas, ResourceLimits};
 use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_card, send_command};
+use taut::diff::diff_canvases;
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
 use taut::journal::Journal;
 use taut::linux;
@@ -142,10 +143,36 @@ fn main() -> io::Result<()> {
             let node = require_arg(&args, 2, "taut unpin <node> [--sock <path>]")?;
             run_simple_cmd(&args[3..], &format!("UNPIN {node}"))
         }
+        Some("diff") => run_diff_cmd(&args[2..]),
         Some("reload") => {
-            let canvas_path = require_arg(&args, 2, "taut reload <canvas_file> [--sock <path>]")?;
-            let abs = fs::canonicalize(canvas_path).unwrap_or_else(|_| PathBuf::from(canvas_path));
-            run_simple_cmd(&args[3..], &format!("RELOAD {}", abs.display()))
+            let sub = &args[2..];
+            if sub.iter().any(|a| a == "--undo") {
+                run_simple_cmd(sub, "RELOAD_UNDO")
+            } else {
+                let dry_run = sub.iter().any(|a| a == "--dry-run");
+                let mut canvas_path: Option<&str> = None;
+                let mut i = 0;
+                while i < sub.len() {
+                    if sub[i] == "--sock" {
+                        i += 2;
+                        continue;
+                    }
+                    if !sub[i].starts_with("--") && canvas_path.is_none() {
+                        canvas_path = Some(sub[i].as_str());
+                    }
+                    i += 1;
+                }
+                let canvas_path = canvas_path.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "usage: taut reload <canvas_file> [--dry-run] [--sock <path>] | taut reload --undo [--sock <path>]",
+                    )
+                })?;
+                let abs =
+                    fs::canonicalize(canvas_path).unwrap_or_else(|_| PathBuf::from(canvas_path));
+                let verb = if dry_run { "DIFF" } else { "RELOAD" };
+                run_simple_cmd(sub, &format!("{verb} {}", abs.display()))
+            }
         }
         Some("snapshot") => {
             let node = require_arg(&args, 2, "taut snapshot <node> [label] [--sock <path>]")?;
@@ -428,7 +455,8 @@ fn print_usage() {
     eprintln!("  taut verify <canvas_file> [--node <name>] [--timeout-ms <ms>] [--cgroup-root <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>]");
     eprintln!("  taut status | graph | inspect <node> | top [--once] | faults | session | checkpoint | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
-    eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--sock <path>]");
+    eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--dry-run] | reload --undo [--sock <path>]");
+    eprintln!("  taut diff <canvas_file> [--sock <path>] | taut diff <old_canvas> <new_canvas>");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
     eprintln!("  taut journal <log_file> | hash <binary> | mcp-config [--sock <path>]");
@@ -437,6 +465,46 @@ fn print_usage() {
     eprintln!("  taut service render|install <canvas_file> [--name <unit>] [--unit-dir <dir>] [--state-dir <dir>] [--sock <path>] [--enable]");
     eprintln!("  taut service uninstall [--name <unit>] [--unit-dir <dir>]");
     eprintln!("  taut replay <journal_file> --canvas <file> --from <seq> [--snapshots <dir>] [--call <node> <card> | --react <spec>] [--apply]");
+}
+
+fn run_diff_cmd(args: &[String]) -> io::Result<()> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--sock" {
+            i += 2;
+            continue;
+        }
+        if args[i].starts_with("--") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unknown flag '{}' (usage: taut diff <canvas_file> [--sock <path>] | taut diff <old_canvas> <new_canvas>)",
+                    args[i]
+                ),
+            ));
+        }
+        positionals.push(args[i].as_str());
+        i += 1;
+    }
+
+    match positionals.as_slice() {
+        [canvas_path] => {
+            let abs = fs::canonicalize(canvas_path).unwrap_or_else(|_| PathBuf::from(canvas_path));
+            run_simple_cmd(args, &format!("DIFF {}", abs.display()))
+        }
+        [old_path, new_path] => {
+            let old = load_canvas(old_path)?;
+            let next = load_canvas(new_path)?;
+            let report = diff_canvases(&old, &next);
+            println!("{}", report.format_cards());
+            Ok(())
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: taut diff <canvas_file> [--sock <path>] | taut diff <old_canvas> <new_canvas>",
+        )),
+    }
 }
 
 fn run_init_cmd(args: &[String]) -> io::Result<()> {

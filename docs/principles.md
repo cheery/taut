@@ -117,6 +117,6 @@ Every principle below is tracked honestly against **what is verified today** and
 *Upgrading tools, testing prompts/models, or evolving a Canvas should always be one step away from clean reversal.*
 
 - **Verified today**:
-  - Single- and multi-node `TX_BEGIN`/`TX_ROLLBACK`, named `SNAPSHOT`/`RESTORE`, atomic `taut_step`, zero-residue dry-run `taut verify`, and safe-by-default dry-run `taut replay` (with opt-in `--apply`) make state mutations, upgrades, and debugging cheap to test and undo.
+  - Single- and multi-node `TX_BEGIN`/`TX_ROLLBACK`, named `SNAPSHOT`/`RESTORE`, atomic `taut_step`, zero-residue dry-run `taut verify`, safe-by-default dry-run `taut replay` (with opt-in `--apply`), and **safe Canvas reload preview & one-step undo** (`taut diff`, `taut reload --dry-run`, `taut reload --undo`, `taut_diff` with plain-language capability/risk summaries) make both state mutations and Canvas/bundle upgrades cheap to preview and undo.
 - **Open goals**:
-  - Extend one-step reversibility to Canvas graph edits and reproducible package rollbacks.
+  - Optional persisted Canvas generation history across daemon restarts (currently in-memory per daemon session, up to 16 generations).

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use taut::canvas::Canvas;
 use taut::control::{default_socket_path, pull_external, send_command};
+use taut::diff::diff_canvases;
 use taut::freezer::SignalGroupController;
 use taut::json::{self, JsonValue, escape_json_str};
 use taut::replay::{ReplayAction, ReplayOptions, parse_react_spec, replay_from_journal};
@@ -145,6 +146,27 @@ fn dispatch_tool(sock: &Path, name: &str, args: Option<&JsonValue>) -> (String, 
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             run_verify_tool(canvas_path, node_filter)
+        }
+        "taut_diff" => {
+            let canvas_path = match req_str(args, "canvas_path") {
+                Ok(p) => p,
+                Err(e) => return (e, true),
+            };
+            let base_path = args
+                .and_then(|a| a.get("base_canvas_path"))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty());
+            if let Some(base) = base_path {
+                match (Canvas::from_file(base), Canvas::from_file(canvas_path)) {
+                    (Ok(old), Ok(next)) => (diff_canvases(&old, &next).format_cards(), false),
+                    (Err(e), _) => (format!("ERR failed to load base canvas: {e}"), true),
+                    (_, Err(e)) => (format!("ERR failed to load canvas: {e}"), true),
+                }
+            } else {
+                let abs = std::fs::canonicalize(canvas_path)
+                    .unwrap_or_else(|_| PathBuf::from(canvas_path));
+                run_ctl(sock, &format!("DIFF {}", abs.display()))
+            }
         }
         "taut_replay" => run_replay_tool(args),
         "taut_logs" => match req_str(args, "node") {
@@ -410,6 +432,7 @@ fn tools_manifest_json() -> &'static str {
 {"name":"taut_session","description":"Inspect the live Canvas session state (session file path, active pinned roots, wip_limit, and latest snapshot refs).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_checkpoint","description":"Atomically persist the live Canvas session state (pinned roots, wip_limit, snapshot refs) to the configured --session checkpoint file.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_verify","description":"Run an isolated, zero-residue dry-run install and contract smoke verification of a declarative Canvas file (or single node) inside a temporary state_dir and Landlock sandbox.","inputSchema":{"type":"object","properties":{"canvas_path":{"type":"string","description":"Path to the .canvas file to verify"},"node":{"type":"string","description":"Optional single node name to verify"}},"required":["canvas_path"],"additionalProperties":false}},
+{"name":"taut_diff","description":"Preview a Canvas change safely with zero side effects: shows added, updated, removed, and unchanged nodes plus plain-language permission summaries and escalation warnings (internet, host paths, pulls, sandbox weakening). Compares against the live daemon by default, or offline against base_canvas_path.","inputSchema":{"type":"object","properties":{"canvas_path":{"type":"string","description":"Path to the proposed .canvas file"},"base_canvas_path":{"type":"string","description":"Optional baseline .canvas file for offline diffing without a running daemon"}},"required":["canvas_path"],"additionalProperties":false}},
 {"name":"taut_replay","description":"Automated Kaizen replay: rewind to the exact logged snapshot at from_seq in a Kaizen journal inside a safe isolated dry-run sandbox and deterministically re-run a failed step (call_node + call_card) or Reactor wave (auto-extracted or react_spec).","inputSchema":{"type":"object","properties":{"journal_path":{"type":"string","description":"Path to Kaizen journal log file"},"canvas_path":{"type":"string","description":"Path to declarative Canvas file"},"from_seq":{"type":"integer","description":"Journal event seq number to rewind to"},"snapshots_dir":{"type":"string","description":"Path to snapshot store directory (required when rewinding stateful nodes)"},"call_node":{"type":"string","description":"Optional node name to call on rewound state"},"call_card":{"type":"string","description":"Optional request card to send to call_node"},"react_spec":{"type":"string","description":"Optional modified Reactor wave spec, e.g. '0,0 until=10 source.x=20'"}},"required":["journal_path","canvas_path","from_seq"],"additionalProperties":false}},
 {"name":"taut_logs","description":"Read the captured per-node stderr ring-buffer from the Taut supervisor.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Canvas node name"}},"required":["node"],"additionalProperties":false}},
 {"name":"taut_call","description":"Pull a capability handle to a Canvas node on demand, send one text card directly over SOCK_SEQPACKET, return its response card, and release the lease.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Target Canvas node name"},"card":{"type":"string","description":"Request card text (e.g. shell command for a taut_shim exec node)"}},"required":["node","card"],"additionalProperties":false}},

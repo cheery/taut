@@ -6,7 +6,7 @@
 //! - Hysteresis freeze/thaw (`cgroup.freeze` or explicit signal fallback)
 //! - Graceful teardown + `pidfd_open` reaping (zero zombies)
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -20,6 +20,7 @@ use crate::canvas::{Canvas, NodeSpec, SandboxMode, SeccompMode, Wire};
 use crate::card::LogicalTag;
 use crate::client::{TAUT_CTRL_FD_ENV, TAUT_STATE_DIR_ENV};
 use crate::control::ControlServer;
+use crate::diff::{self, CanvasDiff};
 use crate::freezer::ProcessController;
 use crate::journal::Journal;
 use crate::landlock::{self, LandlockPolicy};
@@ -41,6 +42,7 @@ const MAX_STDERR_LINE_BYTES: usize = 512;
 const MAX_FAULTS: usize = 64;
 const ANDON_STDERR_TAIL_LINES: usize = 5;
 const MAX_STDERR_DRAIN_CHUNKS: usize = 16;
+const MAX_CANVAS_HISTORY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeState {
@@ -239,6 +241,7 @@ struct Lease {
 struct NodeRuntime {
     spec: NodeSpec,
     pinned: bool,
+    retired: bool,
     state: NodeState,
     ctrl_fd: Option<OwnedFd>,
     pidfd: Option<OwnedFd>,
@@ -255,11 +258,20 @@ impl NodeRuntime {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CanvasGeneration {
+    canvas: Canvas,
+    wip_limit: Option<usize>,
+    pinned_nodes: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReloadSummary {
     pub added: usize,
     pub updated: usize,
     pub removed: usize,
+    pub escalations: usize,
+    pub undo_available: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -293,10 +305,13 @@ pub struct Supervisor<C: ProcessController> {
     andon: Option<AndonState>,
     wip_limit: Option<usize>,
     wires: Vec<Wire>,
+    active_canvas: Canvas,
+    canvas_history: Vec<CanvasGeneration>,
 }
 
 impl<C: ProcessController> Supervisor<C> {
     pub fn new(canvas: Canvas, controller: C) -> Self {
+        let active_canvas = canvas.clone();
         let wip_limit = canvas.max_pinned;
         let wires = canvas.wires;
         let mut nodes = Vec::with_capacity(canvas.nodes.len());
@@ -307,6 +322,7 @@ impl<C: ProcessController> Supervisor<C> {
             nodes.push(NodeRuntime {
                 spec,
                 pinned,
+                retired: false,
                 state: NodeState::Stopped,
                 ctrl_fd: None,
                 pidfd: None,
@@ -337,6 +353,8 @@ impl<C: ProcessController> Supervisor<C> {
             andon: None,
             wip_limit,
             wires,
+            active_canvas,
+            canvas_history: Vec::new(),
         }
     }
 
@@ -593,6 +611,12 @@ impl<C: ProcessController> Supervisor<C> {
     pub fn pin(&mut self, name: &str) -> io::Result<()> {
         self.require_no_andon()?;
         let idx = self.lookup(name)?;
+        if self.nodes[idx].retired {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("node '{name}' was removed from active canvas"),
+            ));
+        }
         if self.nodes[idx].pinned {
             return self.reconcile_node(idx);
         }
@@ -623,7 +647,38 @@ impl<C: ProcessController> Supervisor<C> {
         self.reconcile_node(idx)
     }
 
+    /// Number of previous Canvas generations available for `undo_reload()`.
+    pub fn canvas_history_len(&self) -> usize {
+        self.canvas_history.len()
+    }
+
+    /// Preview the structural & capability-risk diff of reloading `next` against the active Canvas
+    /// without mutating any supervisor state or running processes.
+    pub fn preview_reload(&self, next: &Canvas) -> CanvasDiff {
+        let mut current = self.active_canvas.clone();
+        current.max_pinned = self.wip_limit;
+        for (name, spec) in current.nodes.iter_mut() {
+            if let Some(&idx) = self.index.get(name) {
+                spec.pinned = self.nodes[idx].pinned;
+            }
+        }
+        let mut diff = diff::diff_canvases(&current, next);
+        let effective_limit = next.max_pinned.or(self.wip_limit);
+        if let Some(limit) = effective_limit {
+            let next_pinned = next.nodes.values().filter(|n| n.pinned).count();
+            if next_pinned > limit {
+                diff.wip_check_error = Some(format!(
+                    "reload exceeds kanban wip limit ({next_pinned}/{limit})"
+                ));
+            }
+        }
+        diff
+    }
+
     /// Diff-reconcile a newly parsed Canvas against the live supervisor without disturbing unchanged running nodes.
+    ///
+    /// Saves the previous generation to an in-memory history stack whenever anything changes so
+    /// [`Supervisor::undo_reload`] can reverse a bad edit or bundle upgrade in one step.
     pub fn reload_canvas(&mut self, next: Canvas) -> io::Result<ReloadSummary> {
         self.require_no_andon()?;
         let effective_limit = next.max_pinned.or(self.wip_limit);
@@ -635,10 +690,66 @@ impl<C: ProcessController> Supervisor<C> {
                 )));
             }
         }
-        if next.max_pinned.is_some() {
-            self.wip_limit = next.max_pinned;
+
+        let diff = self.preview_reload(&next);
+        let escalations = diff.escalation_count();
+        if diff.has_changes() {
+            let pinned_nodes: BTreeSet<String> = self
+                .nodes
+                .iter()
+                .filter(|n| !n.retired && n.pinned)
+                .map(|n| n.spec.name.clone())
+                .collect();
+            self.canvas_history.push(CanvasGeneration {
+                canvas: self.active_canvas.clone(),
+                wip_limit: self.wip_limit,
+                pinned_nodes,
+            });
+            if self.canvas_history.len() > MAX_CANVAS_HISTORY {
+                self.canvas_history.remove(0);
+            }
         }
-        self.wires = next.wires;
+
+        let next_wip = next.max_pinned.or(self.wip_limit);
+        let (added, updated, removed) = self.apply_canvas_generation(next, next_wip, None)?;
+        Ok(ReloadSummary {
+            added,
+            updated,
+            removed,
+            escalations,
+            undo_available: !self.canvas_history.is_empty(),
+        })
+    }
+
+    /// Roll back the live Canvas to the immediately preceding generation saved before `reload_canvas`.
+    pub fn undo_reload(&mut self) -> io::Result<ReloadSummary> {
+        let prev = self.canvas_history.pop().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no previous canvas generation to undo",
+            )
+        })?;
+        let (added, updated, removed) =
+            self.apply_canvas_generation(prev.canvas, prev.wip_limit, Some(&prev.pinned_nodes))?;
+        Ok(ReloadSummary {
+            added,
+            updated,
+            removed,
+            escalations: 0,
+            undo_available: !self.canvas_history.is_empty(),
+        })
+    }
+
+    fn apply_canvas_generation(
+        &mut self,
+        next: Canvas,
+        next_wip_limit: Option<usize>,
+        pinned_override: Option<&BTreeSet<String>>,
+    ) -> io::Result<(usize, usize, usize)> {
+        self.wip_limit = next_wip_limit;
+        self.wires = next.wires.clone();
+        self.active_canvas = next.clone();
+
         let mut added = 0usize;
         let mut updated = 0usize;
         let mut removed = 0usize;
@@ -647,21 +758,46 @@ impl<C: ProcessController> Supervisor<C> {
 
         // 1. Add new nodes and update existing specs/pins.
         for (name, spec) in next.nodes {
+            let target_pinned = pinned_override
+                .map(|set| set.contains(&name))
+                .unwrap_or(spec.pinned);
+
             if let Some(&idx) = self.index.get(&name) {
-                let changed = self.nodes[idx].spec != spec || self.nodes[idx].pinned != spec.pinned;
-                self.nodes[idx].pinned = spec.pinned;
+                let was_retired = self.nodes[idx].retired;
+                let exec_spec_changed = !same_runtime_spec(&self.nodes[idx].spec, &spec);
+                let changed =
+                    was_retired || self.nodes[idx].spec != spec || self.nodes[idx].pinned != target_pinned;
+                self.nodes[idx].retired = false;
+                self.nodes[idx].pinned = target_pinned;
                 self.nodes[idx].spec = spec;
-                if changed {
+                if was_retired {
+                    added += 1;
+                } else if changed {
                     updated += 1;
+                }
+                // If runtime confinement/command/limits changed on an active or frozen instance,
+                // stop the stale process so the updated spec takes effect immediately.
+                if exec_spec_changed && self.andon.is_none() {
+                    match self.nodes[idx].state {
+                        NodeState::Running { pid } => {
+                            self.start_stopping(idx, pid, "reload")?;
+                        }
+                        NodeState::Frozen { pid, .. } => {
+                            let n = self.nodes[idx].spec.name.clone();
+                            self.controller.thaw(&n, pid)?;
+                            self.start_stopping(idx, pid, "reload")?;
+                        }
+                        _ => {}
+                    }
                 }
                 self.reconcile_node(idx)?;
             } else {
                 let idx = self.nodes.len();
-                let pinned = spec.pinned;
                 self.index.insert(name, idx);
                 self.nodes.push(NodeRuntime {
                     spec,
-                    pinned,
+                    pinned: target_pinned,
+                    retired: false,
                     state: NodeState::Stopped,
                     ctrl_fd: None,
                     pidfd: None,
@@ -676,22 +812,20 @@ impl<C: ProcessController> Supervisor<C> {
             }
         }
 
-        // 2. Unpin any nodes removed from the declarative Canvas so GC freezes/stops them cleanly.
+        // 2. Retire and unpin nodes removed from the declarative Canvas so GC freezes/stops them cleanly.
         for idx in 0..self.nodes.len() {
-            if !next_names.iter().any(|n| n == &self.nodes[idx].spec.name)
-                && self.nodes[idx].pinned
-            {
-                self.nodes[idx].pinned = false;
-                removed += 1;
-                self.reconcile_node(idx)?;
+            if !next_names.iter().any(|n| n == &self.nodes[idx].spec.name) {
+                let was_pinned = self.nodes[idx].pinned;
+                self.nodes[idx].retired = true;
+                if was_pinned {
+                    self.nodes[idx].pinned = false;
+                    removed += 1;
+                    self.reconcile_node(idx)?;
+                }
             }
         }
 
-        Ok(ReloadSummary {
-            added,
-            updated,
-            removed,
-        })
+        Ok((added, updated, removed))
     }
 
     /// Render the full live Canvas state as blank-line-separated plain-text cards.
@@ -1343,6 +1477,24 @@ impl<C: ProcessController> Supervisor<C> {
             }
             return Ok(());
         };
+        if self.nodes[target_idx].retired {
+            let reason = format!("node '{target_name}' was removed from active canvas");
+            self.send_ctrl_reply(
+                from_ctrl,
+                &format!("pull.reply({from_name})"),
+                &format!("ERR {reason}"),
+            );
+            self.record_fault(&from_name, "pull_rejected", &reason, Vec::new());
+            self.events.push(SupervisorEvent::PullRejected {
+                from: from_name.clone(),
+                to: target_name.to_string(),
+                reason: reason.clone(),
+            });
+            if self.nodes[from_idx].spec.andon_on_reject {
+                self.pull_andon(&from_name, &reason)?;
+            }
+            return Ok(());
+        }
 
         // 2. Runtime DAG cycle guard: prevent refcount GC deadlocks (A -> B -> ... -> A).
         if let Some(cycle_path) = self.detect_runtime_cycle(from_idx, target_idx) {
@@ -1485,6 +1637,17 @@ impl<C: ProcessController> Supervisor<C> {
             });
             return Ok(());
         };
+        if self.nodes[target_idx].retired {
+            let reason = format!("node '{target_name}' was removed from active canvas");
+            self.send_ctrl_reply(client_fd, "external_pull.reply", &format!("ERR {reason}"));
+            self.record_fault("external", "pull_rejected", &reason, Vec::new());
+            self.events.push(SupervisorEvent::PullRejected {
+                from: "external".to_string(),
+                to: target_name.to_string(),
+                reason,
+            });
+            return Ok(());
+        }
 
         let (data_a, data_b) = linux::seqpacket_pair()?;
         let (lease_r, lease_w) = linux::lease_pipe()?;
@@ -1759,6 +1922,22 @@ fn dfs_find_target(
         path.pop();
     }
     false
+}
+
+fn same_runtime_spec(a: &NodeSpec, b: &NodeSpec) -> bool {
+    a.program == b.program
+        && a.args == b.args
+        && a.env == b.env
+        && a.state_dir == b.state_dir
+        && a.ro_paths == b.ro_paths
+        && a.rw_paths == b.rw_paths
+        && a.allow_tcp == b.allow_tcp
+        && a.sandbox == b.sandbox
+        && a.seccomp == b.seccomp
+        && a.sha256 == b.sha256
+        && a.bundle_dir == b.bundle_dir
+        && a.bundle_sha256 == b.bundle_sha256
+        && a.limits == b.limits
 }
 
 #[cfg(test)]
