@@ -35,6 +35,7 @@ pub struct CanvasSnapshot {
     pub andon: String,
     pub wip: String,
     pub faults: usize,
+    pub pending_reviews: usize,
     pub last_fault: Option<String>,
     pub journal_error: Option<String>,
     pub nodes: Vec<NodeRow>,
@@ -102,6 +103,10 @@ pub fn parse_status_cards(raw: &str) -> CanvasSnapshot {
             snap.wip = fields.get("wip").copied().unwrap_or("0/unlimited").to_string();
             snap.faults = fields
                 .get("faults")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            snap.pending_reviews = fields
+                .get("pending_reviews")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
             snap.last_fault = fields.get("last_fault").map(|s| (*s).to_string());
@@ -220,6 +225,19 @@ pub fn summarize_event_card(card: &str) -> Option<String> {
             let err = fields.get("error").copied().unwrap_or("");
             format!("{ctx}: {err}")
         }
+        "review_proposed" => {
+            let id = fields.get("review_id").copied().unwrap_or("?");
+            let kind = fields.get("kind").copied().unwrap_or("?");
+            let risk = fields.get("risk_level").copied().unwrap_or("none");
+            let summary = fields.get("summary").copied().unwrap_or("");
+            format!("#{id} [{kind}/risk={risk}] {summary}")
+        }
+        "review_resolved" => {
+            let id = fields.get("review_id").copied().unwrap_or("?");
+            let outcome = fields.get("outcome").copied().unwrap_or("?");
+            let note = fields.get("note").copied().unwrap_or("");
+            format!("#{id} {outcome} ({note})")
+        }
         _ => String::new(),
     };
     Some(format!("#{seq:<4} {ev:<17} {detail}").trim_end().to_string())
@@ -294,11 +312,15 @@ pub fn render_dashboard(snap: &CanvasSnapshot, recent_events: &[String], use_ans
         "FAULTS: 0".to_string()
     };
 
-    let mut out = Vec::new();
-    out.push(format!(
+    let mut header_line = format!(
         "{bold}TAUT CANVAS{reset}  [{}]  {andon_badge}  WIP: {}  {faults_badge}",
         snap.backend, snap.wip
-    ));
+    );
+    if snap.pending_reviews > 0 {
+        header_line.push_str(&format!("  {yellow}REVIEWS: {}{reset}", snap.pending_reviews));
+    }
+    let mut out = Vec::new();
+    out.push(header_line);
 
     let mut footprint = format!(
         "Footprint: {running} running  {frozen} frozen  {stopped} stopped"

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 
 use crate::canvas::{Canvas, PortType, PullPolicy, SandboxMode, SeccompMode};
 use crate::control::format_event_card;
@@ -12,9 +13,90 @@ use crate::landlock::LandlockPolicy;
 use crate::linux;
 
 use super::reactor::{format_kv_map, parse_react_command};
-use super::{MAX_STDERR_DRAIN_CHUNKS, NodeState, Supervisor};
+use super::{MAX_STDERR_DRAIN_CHUNKS, NodeState, ReviewAction, Supervisor};
 
 impl<C: ProcessController> Supervisor<C> {
+    pub fn format_reviews_cards(&self) -> String {
+        if self.reviews.is_empty() {
+            return "reviews: 0\npending: 0".to_string();
+        }
+        let mut cards = vec![format!(
+            "reviews: {}\npending: {}",
+            self.reviews.len(),
+            self.pending_review_count()
+        )];
+        for r in &self.reviews {
+            let mut lines = vec![
+                format!("review_id: {}", r.id),
+                format!("status: {}", r.status.as_str()),
+                format!("kind: {}", r.kind_str()),
+                format!("source: {}", r.source),
+                format!("summary: {}", r.summary),
+            ];
+            match &r.action {
+                ReviewAction::Reload {
+                    canvas_path,
+                    risk_level,
+                    escalations,
+                    ..
+                } => {
+                    lines.push(format!("canvas_path: {}", canvas_path.display()));
+                    lines.push(format!("risk_level: {risk_level}"));
+                    lines.push(format!("escalations: {escalations}"));
+                }
+                ReviewAction::Decision { detail } => {
+                    if !detail.is_empty() {
+                        lines.push(format!("detail: {detail}"));
+                    }
+                }
+            }
+            if let Some(ref note) = r.resolution_note {
+                lines.push(format!("resolution: {note}"));
+            }
+            cards.push(lines.join("\n"));
+        }
+        cards.join("\n\n")
+    }
+
+    pub fn format_review_detail_card(&self, id: u64) -> io::Result<String> {
+        let Some(r) = self.reviews.iter().find(|r| r.id == id) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown review #{id}"),
+            ));
+        };
+        let mut lines = vec![
+            format!("review_id: {}", r.id),
+            format!("status: {}", r.status.as_str()),
+            format!("kind: {}", r.kind_str()),
+            format!("source: {}", r.source),
+            format!("summary: {}", r.summary),
+        ];
+        if let Some(ref note) = r.resolution_note {
+            lines.push(format!("resolution: {note}"));
+        }
+        match &r.action {
+            ReviewAction::Reload {
+                canvas_path,
+                diff_cards,
+                risk_level,
+                escalations,
+                ..
+            } => {
+                lines.push(format!("canvas_path: {}", canvas_path.display()));
+                lines.push(format!("risk_level: {risk_level}"));
+                lines.push(format!("escalations: {escalations}"));
+                Ok(format!("{}\n\n{diff_cards}", lines.join("\n")))
+            }
+            ReviewAction::Decision { detail } => {
+                if !detail.is_empty() {
+                    lines.push(format!("detail: {detail}"));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
+    }
+
     pub fn format_faults_cards(&self) -> String {
         if self.faults.is_empty() {
             return "faults: 0".to_string();
@@ -96,6 +178,10 @@ impl<C: ProcessController> Supervisor<C> {
             wip_line,
             format!("faults: {}", self.faults.len()),
         ];
+        let pending_reviews = self.pending_review_count();
+        if pending_reviews > 0 {
+            header_lines.push(format!("pending_reviews: {pending_reviews}"));
+        }
         if let Some(last) = self.faults.back() {
             header_lines.push(format!(
                 "last_fault: [{}/{}] {}",
@@ -599,6 +685,103 @@ impl<C: ProcessController> Supervisor<C> {
             self.format_graph_cards()
         } else if cmd == "FAULTS" {
             self.format_faults_cards()
+        } else if cmd == "REVIEWS" {
+            self.format_reviews_cards()
+        } else if let Some(id_str) = cmd.strip_prefix("REVIEW ") {
+            match id_str.trim().parse::<u64>() {
+                Ok(id) => match self.format_review_detail_card(id) {
+                    Ok(card) => card,
+                    Err(e) => format!("ERR {e}"),
+                },
+                Err(_) => format!("ERR invalid review id '{}'", id_str.trim()),
+            }
+        } else if let Some(rest) = cmd.strip_prefix("PROPOSE_RELOAD ") {
+            let (before_sum, summary) = match rest.split_once(" -- ") {
+                Some((lhs, rhs)) => (lhs.trim(), Some(rhs.trim())),
+                None => (rest.trim(), None),
+            };
+            let mut parts = before_sum.splitn(2, char::is_whitespace);
+            match (parts.next(), parts.next().map(str::trim).filter(|s| !s.is_empty())) {
+                (Some(source), Some(path_str)) => match Canvas::from_file(path_str)
+                    .map_err(|e| e.to_string())
+                    .and_then(|proposed| {
+                        self.propose_reload(source, PathBuf::from(path_str), proposed, summary)
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok(item) => {
+                        let (risk, esc) = match &item.action {
+                            ReviewAction::Reload {
+                                risk_level,
+                                escalations,
+                                ..
+                            } => (risk_level.as_str(), *escalations),
+                            _ => ("none", 0),
+                        };
+                        format!(
+                            "OK review_proposed\nreview_id: {}\nkind: reload\nrisk_level: {risk}\nescalations: {esc}\nsummary: {}",
+                            item.id, item.summary
+                        )
+                    }
+                    Err(e) => format!("ERR {e}"),
+                },
+                _ => "ERR usage: PROPOSE_RELOAD <source> <canvas_path> [-- <summary>]".to_string(),
+            }
+        } else if let Some(rest) = cmd.strip_prefix("PROPOSE_DECISION ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            match (parts.next(), parts.next().map(str::trim)) {
+                (Some(source), Some(body)) if !body.is_empty() => {
+                    let (summary, detail) = match body.split_once(" | ") {
+                        Some((s, d)) => (s.trim(), d.trim()),
+                        None => (body, ""),
+                    };
+                    match self.propose_decision(source, summary, detail) {
+                        Ok(item) => format!(
+                            "OK review_proposed\nreview_id: {}\nkind: decision\nsummary: {}",
+                            item.id, item.summary
+                        ),
+                        Err(e) => format!("ERR {e}"),
+                    }
+                }
+                _ => "ERR usage: PROPOSE_DECISION <source> <summary> | <detail>".to_string(),
+            }
+        } else if let Some(rest) = cmd.strip_prefix("APPROVE ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            match parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                Some(id) => {
+                    let note = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                    match self.approve_review(id, note) {
+                        Ok((item, Some(sum))) => format!(
+                            "OK approved\nreview_id: {}\nkind: reload\nadded: {}\nupdated: {}\nremoved: {}\nescalations: {}\nundo_available: {}",
+                            item.id, sum.added, sum.updated, sum.removed, sum.escalations, sum.undo_available
+                        ),
+                        Ok((item, None)) => format!(
+                            "OK approved\nreview_id: {}\nkind: {}\nsummary: {}",
+                            item.id,
+                            item.kind_str(),
+                            item.summary
+                        ),
+                        Err(e) => format!("ERR {e}"),
+                    }
+                }
+                None => "ERR usage: APPROVE <review_id> [note]".to_string(),
+            }
+        } else if let Some(rest) = cmd.strip_prefix("REJECT ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            match parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                Some(id) => {
+                    let reason = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                    match self.reject_review(id, reason) {
+                        Ok(item) => format!(
+                            "OK rejected\nreview_id: {}\nkind: {}\nreason: {}",
+                            item.id,
+                            item.kind_str(),
+                            item.resolution_note.as_deref().unwrap_or("rejected")
+                        ),
+                        Err(e) => format!("ERR {e}"),
+                    }
+                }
+                None => "ERR usage: REJECT <review_id> [reason]".to_string(),
+            }
         } else if cmd == "SESSION" {
             self.format_session_card()
         } else if cmd == "CHECKPOINT" {

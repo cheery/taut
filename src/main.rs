@@ -120,6 +120,59 @@ fn main() -> io::Result<()> {
             run_simple_cmd(&args[3..], &format!("INSPECT {node}"))
         }
         Some("faults") => run_simple_cmd(&args[2..], "FAULTS"),
+        Some("reviews") => run_simple_cmd(&args[2..], "REVIEWS"),
+        Some("review") => {
+            let id = require_arg(&args, 2, "taut review <id> [--sock <path>]")?;
+            run_simple_cmd(&args[3..], &format!("REVIEW {id}"))
+        }
+        Some("propose-reload") => {
+            let canvas_path = require_arg(
+                &args,
+                2,
+                "taut propose-reload <canvas_file> [--summary <text>] [--sock <path>]",
+            )?;
+            let flags = &args[3..];
+            let abs = fs::canonicalize(canvas_path).unwrap_or_else(|_| PathBuf::from(canvas_path));
+            let cmd = match parse_flag(flags, "--summary") {
+                Some(sum) => format!("PROPOSE_RELOAD operator {} -- {sum}", abs.display()),
+                None => format!("PROPOSE_RELOAD operator {}", abs.display()),
+            };
+            run_simple_cmd(flags, &cmd)
+        }
+        Some("propose-decision") => {
+            let summary = require_arg(
+                &args,
+                2,
+                "taut propose-decision <summary> <detail> [--sock <path>]",
+            )?;
+            let detail = require_arg(
+                &args,
+                3,
+                "taut propose-decision <summary> <detail> [--sock <path>]",
+            )?;
+            run_simple_cmd(&args[4..], &format!("PROPOSE_DECISION operator {summary} | {detail}"))
+        }
+        Some("approve") => {
+            let id = require_arg(&args, 2, "taut approve <id> [--note <text>] [--sock <path>]")?;
+            let flags = &args[3..];
+            let cmd = match parse_flag(flags, "--note") {
+                Some(note) => format!("APPROVE {id} {note}"),
+                None => format!("APPROVE {id}"),
+            };
+            run_simple_cmd(flags, &cmd)
+        }
+        Some("reject") => {
+            let id = require_arg(&args, 2, "taut reject <id> [reason] [--sock <path>]")?;
+            let (reason, flag_args) = match args.get(3).map(String::as_str) {
+                Some(tok) if !tok.starts_with("--") => (Some(tok), &args[4..]),
+                _ => (None, &args[3..]),
+            };
+            let cmd = match reason {
+                Some(r) => format!("REJECT {id} {r}"),
+                None => format!("REJECT {id}"),
+            };
+            run_simple_cmd(flag_args, &cmd)
+        }
         Some("session") => run_simple_cmd(&args[2..], "SESSION"),
         Some("checkpoint") => run_simple_cmd(&args[2..], "CHECKPOINT"),
         Some("logs") => {
@@ -411,6 +464,7 @@ fn print_usage() {
     eprintln!("  taut status | graph | inspect <node> | top [--once] | faults | session | checkpoint | logs <node> | wip <n|unlimited> | andon | andon-pull <reason> | andon-clear | events | watch | shutdown [--sock <path>]");
     eprintln!("  taut pin <node> | unpin <node> | call <node> <card> | react <tag> [until=<t>] <n.p=v>... | reload <canvas> [--dry-run] | reload --undo [--sock <path>]");
     eprintln!("  taut diff <canvas_file> [--sock <path>] | taut diff <old_canvas> <new_canvas>");
+    eprintln!("  taut reviews | review <id> | propose-reload <canvas> [--summary <txt>] | propose-decision <sum> <detail> | approve <id> [--note <txt>] | reject <id> [reason] [--sock <path>]");
     eprintln!("  taut snapshot <node> [label] | snapshots <node> | restore <node> <snap_id> [--sock <path>]");
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
     eprintln!("  taut journal <log_file> | hash <binary> | mcp-config [--sock <path>]");

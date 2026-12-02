@@ -196,6 +196,22 @@ pub fn format_event_card(seq: usize, ev: &SupervisorEvent) -> String {
         SupervisorEvent::SupervisorError { context, error } => {
             format!("seq: {seq}\nevent: supervisor_error\ncontext: {context}\nerror: {error}")
         }
+        SupervisorEvent::ReviewProposed {
+            id,
+            source,
+            kind,
+            risk_level,
+            summary,
+        } => {
+            format!(
+                "seq: {seq}\nevent: review_proposed\nreview_id: {id}\nsource: {source}\nkind: {kind}\nrisk_level: {risk_level}\nsummary: {summary}"
+            )
+        }
+        SupervisorEvent::ReviewResolved { id, outcome, note } => {
+            format!(
+                "seq: {seq}\nevent: review_resolved\nreview_id: {id}\noutcome: {outcome}\nnote: {note}"
+            )
+        }
     }
 }
 

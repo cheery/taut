@@ -43,6 +43,7 @@ const MAX_FAULTS: usize = 64;
 const ANDON_STDERR_TAIL_LINES: usize = 5;
 const MAX_STDERR_DRAIN_CHUNKS: usize = 16;
 const MAX_CANVAS_HISTORY: usize = 16;
+const MAX_REVIEWS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeState {
@@ -101,6 +102,68 @@ pub enum SupervisorEvent {
         context: String,
         error: String,
     },
+    ReviewProposed {
+        id: u64,
+        source: String,
+        kind: String,
+        risk_level: String,
+        summary: String,
+    },
+    ReviewResolved {
+        id: u64,
+        outcome: String,
+        note: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+impl ReviewStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReviewStatus::Pending => "pending",
+            ReviewStatus::Approved => "approved",
+            ReviewStatus::Rejected => "rejected",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ReviewAction {
+    Reload {
+        canvas_path: PathBuf,
+        proposed_canvas: Canvas,
+        diff_cards: String,
+        risk_level: String,
+        escalations: usize,
+    },
+    Decision {
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewItem {
+    pub id: u64,
+    pub source: String,
+    pub summary: String,
+    pub status: ReviewStatus,
+    pub resolution_note: Option<String>,
+    pub action: ReviewAction,
+}
+
+impl ReviewItem {
+    pub fn kind_str(&self) -> &'static str {
+        match self.action {
+            ReviewAction::Reload { .. } => "reload",
+            ReviewAction::Decision { .. } => "decision",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,8 +355,10 @@ pub struct Supervisor<C: ProcessController> {
     next_lease_id: u64,
     next_tx_id: u64,
     next_fault_seq: u64,
+    next_review_id: u64,
     events: Vec<SupervisorEvent>,
     faults: VecDeque<FaultRecord>,
+    reviews: VecDeque<ReviewItem>,
     journal_last_error: Option<String>,
     control: Option<ControlServer>,
     journal: Option<Journal>,
@@ -340,8 +405,10 @@ impl<C: ProcessController> Supervisor<C> {
             next_lease_id: 1,
             next_tx_id: 1,
             next_fault_seq: 1,
+            next_review_id: 1,
             events: Vec::new(),
             faults: VecDeque::new(),
+            reviews: VecDeque::new(),
             journal_last_error: None,
             control: None,
             journal: None,
@@ -650,6 +717,210 @@ impl<C: ProcessController> Supervisor<C> {
     /// Number of previous Canvas generations available for `undo_reload()`.
     pub fn canvas_history_len(&self) -> usize {
         self.canvas_history.len()
+    }
+
+    pub fn pending_review_count(&self) -> usize {
+        self.reviews
+            .iter()
+            .filter(|r| r.status == ReviewStatus::Pending)
+            .count()
+    }
+
+    pub fn reviews(&self) -> &VecDeque<ReviewItem> {
+        &self.reviews
+    }
+
+    /// Submit a non-blocking Kanban review proposal for a Canvas reload.
+    ///
+    /// Captures the parsed & validated `Canvas` snapshot at proposal time (TOCTOU-safe) along with
+    /// its plain-language permission diff and escalation count so a human can inspect and approve
+    /// or reject without halting the running Canvas.
+    pub fn propose_reload(
+        &mut self,
+        source: &str,
+        canvas_path: PathBuf,
+        proposed: Canvas,
+        summary: Option<&str>,
+    ) -> io::Result<ReviewItem> {
+        let diff = self.preview_reload(&proposed);
+        if let Some(ref wip_err) = diff.wip_check_error {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, wip_err.clone()));
+        }
+        let risk_level = diff.max_risk().as_str().to_string();
+        let escalations = diff.escalation_count();
+        let diff_cards = diff.format_cards();
+        let summary_str = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "reload {} (+{} ~{} -{}, risk={})",
+                    canvas_path.display(),
+                    diff.added_count(),
+                    diff.updated_count(),
+                    diff.removed_count(),
+                    risk_level
+                )
+            });
+
+        let id = self.next_review_id;
+        self.next_review_id += 1;
+        let item = ReviewItem {
+            id,
+            source: source.to_string(),
+            summary: summary_str.clone(),
+            status: ReviewStatus::Pending,
+            resolution_note: None,
+            action: ReviewAction::Reload {
+                canvas_path,
+                proposed_canvas: proposed,
+                diff_cards,
+                risk_level: risk_level.clone(),
+                escalations,
+            },
+        };
+        if self.reviews.len() >= MAX_REVIEWS {
+            self.reviews.pop_front();
+        }
+        self.reviews.push_back(item.clone());
+        self.events.push(SupervisorEvent::ReviewProposed {
+            id,
+            source: source.to_string(),
+            kind: "reload".to_string(),
+            risk_level,
+            summary: summary_str,
+        });
+        self.broadcast_control_events();
+        Ok(item)
+    }
+
+    /// Submit a non-blocking Kanban decision/increment review card for human sign-off.
+    pub fn propose_decision(
+        &mut self,
+        source: &str,
+        summary: &str,
+        detail: &str,
+    ) -> io::Result<ReviewItem> {
+        let summary = summary.trim();
+        let detail = detail.trim();
+        if summary.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "review proposal summary cannot be empty",
+            ));
+        }
+        let id = self.next_review_id;
+        self.next_review_id += 1;
+        let item = ReviewItem {
+            id,
+            source: source.to_string(),
+            summary: summary.to_string(),
+            status: ReviewStatus::Pending,
+            resolution_note: None,
+            action: ReviewAction::Decision {
+                detail: detail.to_string(),
+            },
+        };
+        if self.reviews.len() >= MAX_REVIEWS {
+            self.reviews.pop_front();
+        }
+        self.reviews.push_back(item.clone());
+        self.events.push(SupervisorEvent::ReviewProposed {
+            id,
+            source: source.to_string(),
+            kind: "decision".to_string(),
+            risk_level: "none".to_string(),
+            summary: summary.to_string(),
+        });
+        self.broadcast_control_events();
+        Ok(item)
+    }
+
+    /// Human-only approval of a pending Kanban review card.
+    /// For `reload` proposals, applies the exact TOCTOU-safe Canvas snapshot captured at proposal time.
+    pub fn approve_review(
+        &mut self,
+        id: u64,
+        note: Option<&str>,
+    ) -> io::Result<(ReviewItem, Option<ReloadSummary>)> {
+        let pos = self
+            .reviews
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown review #{id}")))?;
+        if self.reviews[pos].status != ReviewStatus::Pending {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "review #{id} is already {}",
+                    self.reviews[pos].status.as_str()
+                ),
+            ));
+        }
+
+        let reload_canvas_opt = match &self.reviews[pos].action {
+            ReviewAction::Reload {
+                proposed_canvas, ..
+            } => Some(proposed_canvas.clone()),
+            ReviewAction::Decision { .. } => None,
+        };
+
+        let reload_summary = if let Some(proposed) = reload_canvas_opt {
+            Some(self.reload_canvas(proposed)?)
+        } else {
+            None
+        };
+
+        let clean_note = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.reviews[pos].status = ReviewStatus::Approved;
+        self.reviews[pos].resolution_note = clean_note.clone();
+        let resolved = self.reviews[pos].clone();
+
+        self.events.push(SupervisorEvent::ReviewResolved {
+            id,
+            outcome: "approved".to_string(),
+            note: clean_note.unwrap_or_else(|| "approved".to_string()),
+        });
+        self.broadcast_control_events();
+        Ok((resolved, reload_summary))
+    }
+
+    /// Human-only rejection of a pending Kanban review card.
+    pub fn reject_review(&mut self, id: u64, reason: Option<&str>) -> io::Result<ReviewItem> {
+        let pos = self
+            .reviews
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unknown review #{id}")))?;
+        if self.reviews[pos].status != ReviewStatus::Pending {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "review #{id} is already {}",
+                    self.reviews[pos].status.as_str()
+                ),
+            ));
+        }
+
+        let clean_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.reviews[pos].status = ReviewStatus::Rejected;
+        self.reviews[pos].resolution_note = clean_reason.clone();
+        let resolved = self.reviews[pos].clone();
+
+        self.events.push(SupervisorEvent::ReviewResolved {
+            id,
+            outcome: "rejected".to_string(),
+            note: clean_reason.unwrap_or_else(|| "rejected".to_string()),
+        });
+        self.broadcast_control_events();
+        Ok(resolved)
     }
 
     /// Preview the structural & capability-risk diff of reloading `next` against the active Canvas

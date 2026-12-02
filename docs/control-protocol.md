@@ -37,7 +37,7 @@ Responses use plain UTF-8 `key: value` cards separated by blank lines (`\n\n`):
 
 | Command | Response |
 | --- | --- |
-| `STATUS` | Header card (`backend`, `andon`, `wip`, `faults`, optional `last_fault`, `journal_error`) followed by one card per node (`node`, `state`, optional `pid`, `pinned`, `leases`, `state_dir`, `memory_max`, `memory_current`, `cpu_usage_usec`, `pids_max`, `cpu_max`, `tx`, `last_snapshot`, `stderr_lines`, `last_stderr`, `last_error`). |
+| `STATUS` | Header card (`backend`, `andon`, `wip`, `faults`, optional `pending_reviews`, `last_fault`, `journal_error`) followed by one card per node (`node`, `state`, optional `pid`, `pinned`, `leases`, `state_dir`, `memory_max`, `memory_current`, `cpu_usage_usec`, `pids_max`, `cpu_max`, `tx`, `last_snapshot`, `stderr_lines`, `last_stderr`, `last_error`). |
 | `GRAPH` | Nodes sorted by Reactor topological `(level, name)`: `node`, `level`, `gc_root`, `gc_reachable`, `declared_pulls`, `active_pulls`, `inbound_leases`. |
 | `INSPECT <node>` | Detailed single card: `node`, `state`, `pid`, `pinned`, `cooldown_ms`, `cmd`, `sha256`, optional `bundle`, `sandbox`, `seccomp`, `allow_tcp`, plain-English `permissions`, `state_dir`, optional `snapshot_exclude`, `effective_exec_paths`, `effective_ro_paths`, `effective_rw_paths`, `declared_pulls`, `inbound_leases`, optional `in_ports`/`out_ports`/`wires`/`verify_card`/`verify_expect`, `memory_max`, `memory_current`, `cpu_usage_usec`, `pids_max`, `cpu_max`, `active_tx`, `last_snapshot`, `stderr_lines`, `last_error`, `fault_count`, `last_fault`. |
 | `FAULTS` | `faults: 0`, or one card per fault (`fault`, `source`, `kind`, `message`, optional indented `stderr_tail:`). |
@@ -47,6 +47,8 @@ Responses use plain UTF-8 `key: value` cards separated by blank lines (`\n\n`):
 | `EVENTS` | `events: 0`, or all recorded `SupervisorEvent` cards (`seq`, `event`, ...). |
 | `SNAPSHOTS <node>` | `snapshots: 0` or one card per snapshot (`snap_id`, `node`, `label`, `files`, `bytes`). |
 | `DIFF <abs_canvas_path>` | Read-only reload preview (`RELOAD_DRY_RUN <path>` is an alias): header card (`diff`, `added`, `updated`, `removed`, `unchanged`, `risk_level`, `escalations`, optional `wip_limit`, `wip_check`, `wires_added`, `wires_removed`, `unchanged_nodes`) + one card per changed node (`node`, `change`, `changes`, plain-English `permissions`, and `[HIGH]`/`[WARN]` `warning:` lines). |
+| `REVIEWS` | `reviews: 0\npending: 0`, or summary header + one card per Kanban review item (`review_id`, `status`, `kind`, `source`, `summary`, optional `canvas_path`, `risk_level`, `escalations`, `detail`, `resolution`). |
+| `REVIEW <id>` | Full single review card; for `reload` proposals, includes the complete plain-language `DIFF` cards captured at proposal time. |
 
 ### Live Event Subscription (`WATCH`)
 
@@ -56,7 +58,7 @@ Send `WATCH` on a dedicated connection:
 2. Supervisor pushes one packet per new event (`seq: <N>`, `event: <kind>`, plus event-specific fields):
    - Lifecycle: `spawned`, `confined`, `frozen`, `thawed`, `quiescing`, `quiesced`, `stopping`, `killed`, `exited`
    - Pull & GC: `pull_granted`, `pull_rejected`, `lease_released`
-   - Governance: `andon_pulled`, `andon_cleared`, `wip_limit_hit`, `oom_killed`, `supervisor_error`
+   - Governance: `andon_pulled`, `andon_cleared`, `wip_limit_hit`, `oom_killed`, `supervisor_error`, `review_proposed`, `review_resolved`
    - State & Session: `snapshot_created`, `state_restored`, `tx_started`, `tx_committed`, `tx_rolled_back`, `session_saved`, `session_restored`
    - Reactors: `reactor_reaction`
 
@@ -77,6 +79,10 @@ Send `WATCH` on a dedicated connection:
 | `CHECKPOINT` | Atomically saves `session.card` -> `OK checkpoint saved` + session card. |
 | `ANDON_PULL <reason>` | Freezes all running nodes in place and halts new work -> `OK andon pulled` + Andon card. |
 | `ANDON_CLEAR` | Human-only command: thaws Andon-frozen PIDs and resumes work -> `OK andon cleared` (`resumed_nodes`). |
+| `PROPOSE_RELOAD <src> <abs_path> [-- <summary>]` | Queues a non-blocking Kanban reload proposal capturing the exact parsed `Canvas` snapshot (TOCTOU-safe) and plain-language diff -> `OK review_proposed` (`review_id`, `kind`, `risk_level`, `escalations`, `summary`). |
+| `PROPOSE_DECISION <src> <summary> \| <detail>` | Queues a non-blocking human review card without freezing the Canvas -> `OK review_proposed` (`review_id`, `kind`, `summary`). |
+| `APPROVE <id> [note]` | Human-only command (withheld from `taut_mcp`): approves review `#id`, applying the exact captured `Canvas` snapshot for `reload` proposals (with `--undo` available) -> `OK approved`. |
+| `REJECT <id> [reason]` | Human-only command (withheld from `taut_mcp`): rejects review `#id` with an optional reason -> `OK rejected`. |
 | `SHUTDOWN` | Saves session checkpoint, quiesces/reaps all nodes cleanly, removes socket, and exits -> `OK shutting down`. |
 
 ### State Snapshots, Transactions, Capability Pulls & Reactors

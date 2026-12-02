@@ -267,3 +267,13 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - **Daily-driver guide ([`docs/daily-driver.md`](docs/daily-driver.md))**: Updated end-to-end covering `cargo install --path .`, `taut doctor`, `taut init`, `taut add`, composable kits, `taut reload --dry-run`/`--undo`, `snapshot_exclude` repo transactions, `taut bundle export`/`import`, and `taut_mcp`.
 - **Test suite**: 73/73 passing (35 unit + 38 real-process integration tests including [`tests/p6_3_starter_kits.rs`](tests/p6_3_starter_kits.rs)), 0 external crates, 0 compiler warnings.
 - **Architectural boundary settled (UI decoupled)**: Decided to keep graphical/interactive UI out of `taut` core and build it as a separate project talking to Taut's owner-only (`0600`) `AF_UNIX` `SOCK_SEQPACKET` control socket (`STATUS`, `GRAPH`, `INSPECT`, `WATCH`, `DIFF`, `PIN`/`UNPIN`, `RELOAD_UNDO`, `ANDON_*`), preserving Taut core's zero-dependency simplicity budget.
+
+## 2026-12-02 — Session 3 (cont.): Control Protocol Spec & P6.4 Verified (Kanban Approval / Review Gate)
+
+- **Protocol contract documented**: Added [`docs/control-protocol.md`](docs/control-protocol.md) specifying the `AF_UNIX` `SOCK_SEQPACKET` control plane, card format, `WATCH` streaming pattern, and every command for external UI projects.
+- **What we built in P6.4**:
+  - **Non-blocking Kanban review queue ([`src/supervisor/mod.rs`](src/supervisor/mod.rs), [`control_plane.rs`](src/supervisor/control_plane.rs), [`src/top.rs`](src/top.rs))**: Added `ReviewItem` (`reload` and `decision` proposals), `REVIEWS`/`REVIEW <id>`/`PROPOSE_RELOAD`/`PROPOSE_DECISION`/`APPROVE`/`REJECT`, `ReviewProposed`/`ReviewResolved` events over `WATCH` + journal, `pending_reviews:` in `STATUS`, and calm `REVIEWS: N` badge in `taut top` when pending items exist.
+  - **TOCTOU Poka-Yoke**: `propose_reload` parses, validates, and snapshots the exact `Canvas` struct + plain-language diff at proposal time — modifying the `.canvas` file on disk afterwards cannot smuggle unreviewed escalations (`sandbox: off`, `allow_tcp: true`) when the human runs `taut approve <id>`.
+  - **Human-only approval boundary**: [`taut_mcp`](src/bin/taut_mcp.rs) exposes `taut_propose_reload`, `taut_propose_decision`, and `taut_reviews` (now 28 tools) while strictly withholding `approve`/`reject` alongside `andon-clear`.
+- **Scope Kaizen**: Dropped persistent daemon reload history as unnecessary *muda* (`.canvas` files live in git), and queued **P6.5 OpenSSH-signed bundles (`ssh-keygen -Y`)** next.
+- **Test suite**: 74/74 passing (35 unit + 39 real-process integration tests including [`tests/p6_4_kanban_review_gate.rs`](tests/p6_4_kanban_review_gate.rs)), 0 external crates, 0 compiler warnings.

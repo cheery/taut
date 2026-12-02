@@ -133,6 +133,36 @@ fn dispatch_tool(sock: &Path, name: &str, args: Option<&JsonValue>) -> (String, 
             Err(e) => (e, true),
         },
         "taut_faults" => run_ctl(sock, "FAULTS"),
+        "taut_reviews" => run_ctl(sock, "REVIEWS"),
+        "taut_propose_reload" => {
+            let canvas_path = match req_str(args, "canvas_path") {
+                Ok(p) => p,
+                Err(e) => return (e, true),
+            };
+            let abs = std::fs::canonicalize(canvas_path)
+                .unwrap_or_else(|_| PathBuf::from(canvas_path));
+            let summary = args
+                .and_then(|a| a.get("summary"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cmd = match summary {
+                Some(s) => format!("PROPOSE_RELOAD mcp {} -- {s}", abs.display()),
+                None => format!("PROPOSE_RELOAD mcp {}", abs.display()),
+            };
+            run_ctl(sock, &cmd)
+        }
+        "taut_propose_decision" => {
+            let summary = match req_str(args, "summary") {
+                Ok(s) => s,
+                Err(e) => return (e, true),
+            };
+            let detail = args
+                .and_then(|a| a.get("detail"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            run_ctl(sock, &format!("PROPOSE_DECISION mcp {summary} | {detail}"))
+        }
         "taut_session" => run_ctl(sock, "SESSION"),
         "taut_checkpoint" => run_ctl(sock, "CHECKPOINT"),
         "taut_verify" => {
@@ -429,6 +459,9 @@ fn tools_manifest_json() -> &'static str {
 {"name":"taut_graph","description":"Inspect the Canvas dependency DAG in Reactor topological order (levels, GC reachability, declared and active capability pulls).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_inspect","description":"Inspect a single Canvas node in detail: lifecycle state, command, pinned SHA-256 digest, effective Landlock ro/rw paths, seccomp mode, declared pulls, active inbound leases, Reactor ports/wires, resource budgets, active tx/snapshot, stderr summary, and recent faults.","inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Canvas node name to inspect"}},"required":["node"],"additionalProperties":false}},
 {"name":"taut_faults","description":"Inspect recent Canvas faults (crashes, OOM kills, pull rejections, WIP limit hits, and supervisor I/O errors) with captured stderr tails.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"taut_reviews","description":"Inspect pending and resolved Kanban human review items (proposed Canvas reloads and decisions). Only a human operator can approve or reject reviews via the host CLI.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"taut_propose_reload","description":"Submit a non-blocking Kanban review card proposing a Canvas reload without halting running nodes. Captures the validated Canvas snapshot and plain-language permission diff for human approval via 'taut approve <id>'.","inputSchema":{"type":"object","properties":{"canvas_path":{"type":"string","description":"Path to the proposed .canvas file"},"summary":{"type":"string","description":"Optional plain-English explanation of why this change is proposed"}},"required":["canvas_path"],"additionalProperties":false}},
+{"name":"taut_propose_decision","description":"Submit a non-blocking Kanban review card requesting human sign-off on a completed increment or design choice without freezing the Canvas via Andon.","inputSchema":{"type":"object","properties":{"summary":{"type":"string","description":"Short one-line summary of the decision or increment"},"detail":{"type":"string","description":"Context or options for the human reviewer"}},"required":["summary"],"additionalProperties":false}},
 {"name":"taut_session","description":"Inspect the live Canvas session state (session file path, active pinned roots, wip_limit, and latest snapshot refs).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_checkpoint","description":"Atomically persist the live Canvas session state (pinned roots, wip_limit, snapshot refs) to the configured --session checkpoint file.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
 {"name":"taut_verify","description":"Run an isolated, zero-residue dry-run install and contract smoke verification of a declarative Canvas file (or single node) inside a temporary state_dir and Landlock sandbox.","inputSchema":{"type":"object","properties":{"canvas_path":{"type":"string","description":"Path to the .canvas file to verify"},"node":{"type":"string","description":"Optional single node name to verify"}},"required":["canvas_path"],"additionalProperties":false}},

@@ -12,17 +12,19 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — Phase 6 core slices P6.1–P6.3 complete!)*
+*(Empty — ready to pull P6.5.)*
 
 ---
 
 ## Ready (Next Pull)
 
-- [ ] *(Decision open: Option C — Human-in-the-loop Kanban AI approval/review gate; Option D — Signed bundles & persistent reload history; or `docs/control-protocol.md` contract for the separate UI project.)*
+- [ ] **P6.5 — OpenSSH-Signed Portable Bundles (`ssh-keygen -Y`)**: Sign and verify `.taut.tar` bundles using standard Linux OpenSSH keys (`taut bundle sign` / `taut bundle import --allowed-signers <file>`) with zero hand-rolled cryptography.
 
 ---
 
 ## Done (Verified)
+
+- [x] **P6.4 — Human-in-the-Loop Kanban Approval / Review Gate**: Added non-blocking supervisor Kanban review queue ([`src/supervisor/mod.rs`](src/supervisor/mod.rs), [`control_plane.rs`](src/supervisor/control_plane.rs): `REVIEWS`, `REVIEW <id>`, TOCTOU-safe `PROPOSE_RELOAD` capturing the validated `Canvas` snapshot + plain-language diff at proposal time, `PROPOSE_DECISION`, human-only `APPROVE`/`REJECT`, `ReviewProposed`/`ReviewResolved` events over `WATCH`/journal, `pending_reviews` in `STATUS` & `REVIEWS: N` badge in [`taut top`](src/top.rs)), CLI (`reviews`, `review`, `propose-reload`, `propose-decision`, `approve`, `reject`), MCP (`taut_reviews`, `taut_propose_reload`, `taut_propose_decision` — strictly withholding `approve`/`reject` from AI), and updated [`docs/control-protocol.md`](docs/control-protocol.md). Verified 74/74 tests including [`tests/p6_4_kanban_review_gate.rs`](tests/p6_4_kanban_review_gate.rs).
 
 - [x] **P6.3 — Reusable Starter Kits (`examples/kits/`) & Daily-Driver Polish**: Added 3 verified reusable `include:` kits ([`examples/kits/dev-basics.canvas`](examples/kits/dev-basics.canvas), [`examples/kits/python-kit.canvas`](examples/kits/python-kit.canvas), [`examples/kits/repo-sandbox.canvas`](examples/kits/repo-sandbox.canvas)), 5-line composed workspace example ([`examples/composed-workspace.canvas`](examples/composed-workspace.canvas)), updated [`docs/daily-driver.md`](docs/daily-driver.md) with `cargo install --path .`, `taut doctor`, `taut add`, `snapshot_exclude`, `taut reload --dry-run/--undo`, and `taut bundle export/import`. Verified 73/73 tests including [`tests/p6_3_starter_kits.rs`](tests/p6_3_starter_kits.rs).
 
