@@ -12,13 +12,12 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — ready to pull P6.2.)*
+*(Empty — ready to pull P6.3.)*
 
 ---
 
 ## Ready (Next Pull)
 
-- [ ] **P6.2 — `taut doctor` Host Readiness Check & Guided `taut add`**: Plain-English environment diagnostics (`taut doctor`) and Poka-Yoke `taut add` (preview plain-language permissions + run `taut verify` before atomically saving `.canvas`).
 - [ ] **P6.3 — Reusable Starter Kits (`examples/kits/`) & Daily-Driver Polish**: Composable `include:` kits verified end-to-end plus install/real-repo guide updates.
 - [ ] **P6.4 — Calm Interactive Canvas UI (`taut ui` / Interactive `taut top`)**: Beginner-friendly interactive local view over `WATCH` + `STATUS` (inspect permissions, pin/unpin, undo, clear Andon without memorizing CLI flags).
 - [ ] *(Discuss before session end: Option C Kanban AI approval/review gate & Option D signed bundles + persistent reload history.)*
@@ -26,6 +25,8 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 ---
 
 ## Done (Verified)
+
+- [x] **P6.2 — `taut doctor` Host Readiness Check & Guided `taut add`**: Added [`src/doctor.rs`](src/doctor.rs) implementing non-destructive plain-English host diagnostics (`taut doctor`: Landlock ABI, `seccomp-bpf`, rootless cgroup v2 delegation, companion `taut_shim`/`taut_mcp` binaries, bundle store, live daemon/socket permissions, and `systemd --user` unit status) plus Poka-Yoke `taut add` (validates full composed `.canvas`, renders minimal non-default card, prints plain-language permission & risk diff, runs zero-residue `taut verify --node <name>` before atomically updating `.canvas`, supports `--dry-run`/`--no-verify`). Verified 72/72 tests including [`tests/p6_2_doctor_and_add.rs`](tests/p6_2_doctor_and_add.rs).
 
 - [x] **P6.1 — Fast Real-Repo Snapshots (`snapshot_exclude` & Hardlink-CoW Deduplication)**: Added declarative `snapshot_exclude:` on Canvas nodes ([`src/canvas.rs`](src/canvas.rs), surfaced in `INSPECT` & `diff`), upgraded [`SnapshotStore`](src/snapshot.rs) with `create_with_excludes` (skipping excluded build/cache/VCS trees like `target`, `node_modules`, `.git` and deduplicating unchanged files against the previous snapshot via byte-verified `fs::hard_link` sharing inodes) and `restore_with_excludes` (always breaking hardlinks via `fs::copy` so live writes never corrupt snapshots, while preserving excluded trees in-place via O(1) `fs::rename`), wired through Supervisor snapshots, single/group transactions, and `taut replay`. Verified 69/69 tests including [`tests/p6_1_repo_snapshots_and_dedup.rs`](tests/p6_1_repo_snapshots_and_dedup.rs).
 

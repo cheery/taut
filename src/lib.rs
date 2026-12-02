@@ -4,6 +4,7 @@ pub mod card;
 pub mod client;
 pub mod control;
 pub mod diff;
+pub mod doctor;
 pub mod freezer;
 pub mod journal;
 pub mod json;

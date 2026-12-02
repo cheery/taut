@@ -10,6 +10,7 @@ use taut::bundle::{
 use taut::canvas::{Canvas, ResourceLimits, parse_byte_size};
 use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_card, send_command};
 use taut::diff::diff_canvases;
+use taut::doctor::{AddNodeOptions, NodeEntrySource, add_node_to_canvas, run_doctor};
 use taut::freezer::{CgroupV2Controller, ProcessController, SignalGroupController, probe_cgroup_root};
 use taut::journal::Journal;
 use taut::linux;
@@ -27,6 +28,8 @@ fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("init") => run_init_cmd(&args[2..]),
+        Some("doctor") => run_doctor_cmd(&args[2..]),
+        Some("add") => run_add_cmd(&args[2..]),
         Some("run") => {
             let canvas_path = require_arg(
                 &args,
@@ -400,6 +403,8 @@ fn print_usage() {
     eprintln!("Taut — Rootless Pull-Based Canvas Supervisor");
     eprintln!("Usage:");
     eprintln!("  taut init [path] [--name <name>] [--force]");
+    eprintln!("  taut doctor [--sock <path>] [--store <dir>]");
+    eprintln!("  taut add <canvas_file> <node_name> (--exec <cmd> | --bundle <ref> | --cmd <cmd>) [--state-dir <dir>] [--snapshot-exclude <list>] [--verify-card <c>] [--verify-expect <e>] [--dry-run] [--no-verify]");
     eprintln!("  taut run <canvas_file> [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>]");
     eprintln!("  taut verify <canvas_file> [--node <name>] [--timeout-ms <ms>] [--cgroup-root <dir>]");
     eprintln!("  taut daemon <canvas_file> [--sock <path>] [--cgroup-root <dir>] [--log <file>] [--snapshots <dir>] [--session <file>]");
@@ -416,6 +421,158 @@ fn print_usage() {
     eprintln!("  taut service render|install <canvas_file> [--name <unit>] [--unit-dir <dir>] [--state-dir <dir>] [--sock <path>] [--enable]");
     eprintln!("  taut service uninstall [--name <unit>] [--unit-dir <dir>]");
     eprintln!("  taut replay <journal_file> --canvas <file> --from <seq> [--snapshots <dir>] [--call <node> <card> | --react <spec>] [--apply]");
+}
+
+fn run_doctor_cmd(args: &[String]) -> io::Result<()> {
+    let sock = parse_flag(args, "--sock").map(PathBuf::from);
+    let store = parse_flag(args, "--store").map(PathBuf::from);
+    let report = run_doctor(sock.as_deref(), store.as_deref());
+    println!("{}", report.format_cards());
+    if report.has_failures() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_add_cmd(args: &[String]) -> io::Result<()> {
+    let usage = "taut add <canvas_file> <node_name> (--exec <cmd> | --bundle <ref> | --cmd <cmd>) [--state-dir <dir>] [--snapshot-exclude <list>] [--ro-path <p>]* [--rw-path <p>]* [--allow-tcp] [--seccomp <mode>] [--pulls <targets>] [--memory-max <sz>] [--pids-max <n>] [--cpu-max <v>] [--cooldown-ms <ms>] [--pinned] [--verify-card <c>] [--verify-expect <e>] [--dry-run] [--no-verify] [--cgroup-root <dir>]";
+    let canvas_path = args
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("usage: {usage}")))?;
+    let name = args
+        .get(1)
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("usage: {usage}")))?;
+    let flags = &args[2..];
+
+    let exec_opt = parse_flag(flags, "--exec").map(str::to_string);
+    let cmd_opt = parse_flag(flags, "--cmd").map(str::to_string);
+    let bundle_opt = parse_flag(flags, "--bundle").map(str::to_string);
+
+    let source = match (exec_opt, cmd_opt, bundle_opt) {
+        (Some(e), None, None) => NodeEntrySource::Exec(e),
+        (None, Some(c), None) => NodeEntrySource::Cmd(c),
+        (None, None, Some(b)) => NodeEntrySource::Bundle(b),
+        (None, None, None) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("must specify exactly one of --exec, --cmd, or --bundle (usage: {usage})"),
+            ));
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot combine --exec, --cmd, and --bundle; choose exactly one",
+            ));
+        }
+    };
+
+    let cooldown_ms = parse_flag(flags, "--cooldown-ms")
+        .map(|v| {
+            v.parse::<u64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid --cooldown-ms '{v}'"),
+                )
+            })
+        })
+        .transpose()?;
+
+    let mut snapshot_exclude = Vec::new();
+    for raw in parse_multi_string_flag(flags, "--snapshot-exclude") {
+        for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+            let t = tok.trim();
+            if !t.is_empty() && !snapshot_exclude.iter().any(|x| x == t) {
+                snapshot_exclude.push(t.to_string());
+            }
+        }
+    }
+
+    let cgroup_arg = parse_flag(flags, "--cgroup-root").map(PathBuf::from);
+    let opts = AddNodeOptions {
+        canvas_path: canvas_path.clone(),
+        name: name.clone(),
+        source,
+        state_dir: parse_flag(flags, "--state-dir").map(str::to_string),
+        snapshot_exclude,
+        ro_paths: parse_multi_string_flag(flags, "--ro-path"),
+        rw_paths: parse_multi_string_flag(flags, "--rw-path"),
+        allow_tcp: flags.iter().any(|a| a == "--allow-tcp"),
+        seccomp: parse_flag(flags, "--seccomp").map(str::to_string),
+        pulls: parse_flag(flags, "--pulls").map(str::to_string),
+        memory_max: parse_flag(flags, "--memory-max").map(str::to_string),
+        pids_max: parse_flag(flags, "--pids-max").map(str::to_string),
+        cpu_max: parse_flag(flags, "--cpu-max").map(str::to_string),
+        cooldown_ms,
+        pinned: flags.iter().any(|a| a == "--pinned"),
+        verify_card: parse_flag(flags, "--verify-card").map(str::to_string),
+        verify_expect: parse_flag(flags, "--verify-expect").map(str::to_string),
+        dry_run: flags.iter().any(|a| a == "--dry-run"),
+        skip_verify: flags.iter().any(|a| a == "--no-verify"),
+    };
+
+    let mut succeeded = false;
+    with_backend(cgroup_arg, |controller| {
+        let outcome = add_node_to_canvas(&opts, controller)?;
+        let verify_ok = outcome
+            .verify_report
+            .as_ref()
+            .map(|r| r.all_passed())
+            .unwrap_or(true);
+        let status = if !verify_ok {
+            "rejected_verify_failed"
+        } else if opts.dry_run {
+            "dry_run_ok"
+        } else {
+            "ok"
+        };
+        let verified_str = match &outcome.verify_report {
+            Some(r) if r.all_passed() => "pass",
+            Some(_) => "fail",
+            None => "skipped",
+        };
+        println!(
+            "add: {status}\nnode: {name}\ncanvas: {}\napplied: {}\nverified: {}\nrisk_level: {}",
+            canvas_path.display(),
+            outcome.applied,
+            verified_str,
+            outcome.diff.max_risk().as_str()
+        );
+        println!("\n{}", outcome.diff.format_cards());
+        if let Some(ref rep) = outcome.verify_report {
+            println!("\n{}", rep.format_cards());
+        }
+        if outcome.applied {
+            println!(
+                "\nnext: taut reload {} (if daemon is running)",
+                canvas_path.display()
+            );
+        }
+        succeeded = verify_ok;
+        Ok(())
+    })?;
+
+    if !succeeded {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn parse_multi_string_flag(args: &[String], flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag
+            && let Some(val) = args.get(i + 1)
+        {
+            out.push(val.clone());
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn run_diff_cmd(args: &[String]) -> io::Result<()> {
