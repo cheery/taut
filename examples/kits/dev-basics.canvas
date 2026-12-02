@@ -1,0 +1,22 @@
+# Reusable Starter Kit: Offline Shell & Notes Scratchpad
+# Include from any workspace via: `include: kits/dev-basics.canvas`
+
+node: shell-sandbox
+exec: /bin/sh -c
+state_dir: /tmp/taut-kit-shell
+memory_max: 256M
+pids_max: 32
+cpu_max: 100%
+cooldown_ms: 5000
+verify_card: echo shell-kit-ok
+verify_expect: shell-kit-ok
+
+node: notes-store
+exec: /bin/sh -c
+state_dir: /tmp/taut-kit-notes
+memory_max: 64M
+pids_max: 16
+cpu_max: 50%
+cooldown_ms: 3000
+verify_card: echo note-ok > note.txt && cat note.txt
+verify_expect: note-ok

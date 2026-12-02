@@ -1,62 +1,134 @@
-# Taut Daily-Driver Guide (Rootless Ubuntu + `systemd --user` + MCP)
+# Taut Daily-Driver Guide (Rootless Linux + `systemd --user` + MCP)
 
-Run Taut continuously on standard Linux with real delegated **cgroup v2** (`cpu`, `memory`, `pids`, `cgroup.freeze`), **Landlock ABI 8**, **seccomp-bpf**, **session resume**, and **AI MCP integration** — with zero root privileges.
+Run Taut continuously on standard Linux with real delegated **cgroup v2** (`cpu`, `memory`, `pids`, `cgroup.freeze`), **Landlock ABI 8**, **seccomp-bpf**, **session resume**, **fast repo snapshots**, and **AI MCP integration** — with zero root privileges.
 
-## 1. Build, Initialize & Verify (Zero Host Residue)
+---
+
+## 1. Install & Check Your Machine
+
+Install `taut`, `taut_shim`, and `taut_mcp` onto your `$PATH` (or run directly from `./target/release/`):
 
 ```bash
-cargo build --release
-./target/release/taut init workspace.canvas       # or use examples/dev-workspace.canvas directly
-./target/release/taut verify workspace.canvas
+cargo install --path .
+taut doctor
 ```
 
-`taut verify` tests every node inside a disposable sandbox (`state_dir` redirected, host `rw_path` stripped, Landlock + `seccomp-bpf` enforced) and reports `host_residue: none`.
+`taut doctor` checks Landlock, `seccomp-bpf`, delegated cgroup v2, companion binaries, your bundle store, and live daemon health in plain English.
 
-## 2. Install as a Rootless `systemd --user` Service
+---
+
+## 2. Create or Compose a Workspace Canvas
+
+Start from scratch in one command:
+
+```bash
+taut init workspace.canvas
+taut verify workspace.canvas
+```
+
+Or compose reusable starter kits from [`examples/kits/`](../examples/kits/) (see [`examples/composed-workspace.canvas`](../examples/composed-workspace.canvas)):
+
+```text
+canvas: my-workspace
+max_pinned: 2
+include: kits/dev-basics.canvas
+include: kits/python-kit.canvas
+include: kits/repo-sandbox.canvas
+```
+
+Add new tools safely with Poka-Yoke verification (shows plain-English permissions and runs `taut verify` before touching your `.canvas`):
+
+```bash
+taut add workspace.canvas my-repo \
+  --exec "/bin/sh -c" \
+  --state-dir /home/you/src/my-repo \
+  --snapshot-exclude "target, node_modules, .git" \
+  --verify-card "ls" --verify-expect "Cargo.toml"
+```
+
+Every node inherits secure defaults automatically (`sandbox: landlock`, `seccomp: baseline`, `pulls: none`, `allow_tcp: false`).
+
+---
+
+## 3. Run as a Rootless `systemd --user` Service
 
 Preview the generated unit file without touching disk:
 
 ```bash
-./target/release/taut service render examples/dev-workspace.canvas
+taut service render workspace.canvas
 ```
 
-Install into `~/.config/systemd/user/taut.service` (creates `~/.local/state/taut/` for `session.card`, `snapshots/`, and `kaizen.log` automatically):
+Install and start `~/.config/systemd/user/taut.service` (creates `~/.local/state/taut/` for `session.card`, `snapshots/`, and `kaizen.log` automatically):
 
 ```bash
-./target/release/taut service install examples/dev-workspace.canvas --enable
+taut service install workspace.canvas --enable
 ```
 
-Because the unit sets `Delegate=yes`, `systemd --user` automatically grants Taut a writable cgroup v2 subtree (`cpu`, `memory`, `pids`, `cgroup.freeze`) on login.
+Because the unit sets `Delegate=yes`, `systemd --user` grants Taut a writable rootless cgroup v2 subtree (`cpu`, `memory`, `pids`, `cgroup.freeze`) automatically on login.
 
 ### Service Management
 
 ```bash
 systemctl --user status taut.service
 systemctl --user reload taut.service    # hot-reconcile edited .canvas without restarting unchanged nodes
-systemctl --user restart taut.service   # sends SIGTERM -> QUIESCE flush -> resumes pinned roots & wip_limit
-./target/release/taut service uninstall # removes ~/.config/systemd/user/taut.service cleanly
+systemctl --user restart taut.service   # SIGTERM -> QUIESCE flush -> resumes pinned roots & wip_limit
+taut service uninstall                  # removes ~/.config/systemd/user/taut.service cleanly
 ```
 
-## 3. Daily Commands
+---
+
+## 4. Everyday Commands
 
 Because the unit binds `%t/taut.sock` (`$XDG_RUNTIME_DIR/taut.sock`, matching Taut's default socket), you do not need `--sock`:
 
 ```bash
-taut status                                    # live Canvas overview (backend, Andon, WIP, faults, nodes)
-taut inspect shell-sandbox                     # full single-card view: Landlock paths, seccomp, sha256, budgets, leases, faults
-taut call py-tools "print(sum(range(100)))"    # pull-activate, execute, return card, auto-freeze after cooldown
+taut top                                       # calm live dashboard (Running/Frozen/Stopped, RAM, CPU, WIP, Andon, events)
+taut status                                    # full plain-text status cards
+taut inspect py-tools                          # plain-English permissions, Landlock paths, seccomp, CPU/RAM, leases, faults
+taut call py-tools "print(sum(range(100)))"    # pull-activate, run, return card, auto-freeze after cooldown
 taut faults                                    # inspect any crashes, OOM kills, pull rejections, or supervisor I/O errors
 taut logs shell-sandbox                        # read captured per-node stderr ring-buffer
-taut hash /path/to/binary                      # print `sha256: <hex>` line ready to pin in a .canvas manifest
-taut replay ~/.local/state/taut/kaizen.log --canvas examples/dev-workspace.canvas --from <seq> --snapshots ~/.local/state/taut/snapshots --call notes-store "cat scratch.txt"
 ```
 
-## 4. Connect an AI Agent via `taut_mcp`
+### Safe Canvas Evolution & One-Step Undo
+
+Always preview changes (especially after an AI edits your `.canvas`) before applying them:
+
+```bash
+taut reload workspace.canvas --dry-run         # shows added/updated/unchanged nodes + plain-English risk warnings
+taut reload workspace.canvas                   # applies changes; unchanged running nodes keep their PIDs
+taut reload --undo                             # reverses the reload cleanly in one step
+```
+
+### Fast Real-Repo Transactions & Rollback
+
+Declare `snapshot_exclude: target, node_modules, .git` on project nodes so snapshots skip build/cache/VCS directories, hardlink-deduplicate unchanged files, and preserve excluded directories in-place on rollback:
+
+```bash
+taut tx-begin my-repo
+taut call my-repo "cargo test"
+taut tx-rollback my-repo                       # reverts tracked source files; target/ and .git/ stay untouched
+```
+
+### Portable Single-File Bundles
+
+Move verified tools between Linux machines without central servers or lock-in:
+
+```bash
+taut pack /path/to/tool --name my-tool --verify-card "ping" --verify-expect "pong"
+taut bundle export sha256:<digest> --out my-tool.taut.tar
+# On another Linux machine:
+taut bundle import my-tool.taut.tar --expect sha256:<digest>
+```
+
+---
+
+## 5. Connect an AI Agent via `taut_mcp`
 
 Print a ready-to-paste MCP server configuration block pointing at your running daemon socket:
 
 ```bash
-./target/release/taut mcp-config
+taut mcp-config
 ```
 
-Paste the JSON into your MCP client configuration (e.g., Antigravity / `agy` or Claude Code). The agent receives 24 Lean tools including atomic `taut_step` (auto-commit on success, auto-rollback on failure), `taut_inspect`, `taut_verify`, `taut_replay`, `taut_session`, and `taut_andon_pull` — while `taut andon-clear` remains a human-only CLI safety boundary.
+Paste the JSON into your MCP client configuration (e.g., Antigravity / `agy` or Claude Code). The agent receives 25 Lean tools including atomic `taut_step` (auto-commit on success, auto-rollback on failure), read-only `taut_diff`, `taut_inspect`, `taut_verify`, `taut_replay`, `taut_session`, and `taut_andon_pull` — while live `taut reload`, `taut reload --undo`, and `taut andon-clear` remain human-only host CLI boundaries.

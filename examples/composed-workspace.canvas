@@ -1,0 +1,17 @@
+# Composed Daily-Driver Workspace Canvas
+#
+# Every tool pulled from `kits/` inherits Taut's secure defaults automatically:
+#   - Offline (no internet access unless `allow_tcp: true` is declared)
+#   - Isolated (writes confined to each tool's own `state_dir`)
+#   - On-demand (freezes and stops automatically when idle)
+#
+# Quick start:
+#   taut doctor
+#   taut verify examples/composed-workspace.canvas
+#   taut service install examples/composed-workspace.canvas --enable
+
+canvas: composed-workspace
+max_pinned: 2
+include: kits/dev-basics.canvas
+include: kits/python-kit.canvas
+include: kits/repo-sandbox.canvas

@@ -1,0 +1,16 @@
+# Reusable Starter Kit: Transactional Project Repository Sandbox
+#
+# Point `state_dir` at a real project directory (or copy this node into your workspace)
+# so `taut_step` and `taut tx-begin` / `tx-rollback` snapshot source files rapidly while
+# skipping and preserving build caches & VCS metadata (`target`, `node_modules`, `.git`).
+
+node: repo-work
+exec: /bin/sh -c
+state_dir: /tmp/taut-kit-repo
+snapshot_exclude: target, node_modules, .git, __pycache__
+memory_max: 512M
+pids_max: 64
+cpu_max: 100%
+cooldown_ms: 5000
+verify_card: mkdir -p src && echo ok > src/check.txt && cat src/check.txt
+verify_expect: ok

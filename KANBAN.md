@@ -12,19 +12,19 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — ready to pull P6.3.)*
+*(Empty — Phase 6 core slices P6.1–P6.3 complete!)*
 
 ---
 
 ## Ready (Next Pull)
 
-- [ ] **P6.3 — Reusable Starter Kits (`examples/kits/`) & Daily-Driver Polish**: Composable `include:` kits verified end-to-end plus install/real-repo guide updates.
-- [ ] **P6.4 — Calm Interactive Canvas UI (`taut ui` / Interactive `taut top`)**: Beginner-friendly interactive local view over `WATCH` + `STATUS` (inspect permissions, pin/unpin, undo, clear Andon without memorizing CLI flags).
-- [ ] *(Discuss before session end: Option C Kanban AI approval/review gate & Option D signed bundles + persistent reload history.)*
+- [ ] *(Decision open: Option C — Human-in-the-loop Kanban AI approval/review gate; Option D — Signed bundles & persistent reload history; or `docs/control-protocol.md` contract for the separate UI project.)*
 
 ---
 
 ## Done (Verified)
+
+- [x] **P6.3 — Reusable Starter Kits (`examples/kits/`) & Daily-Driver Polish**: Added 3 verified reusable `include:` kits ([`examples/kits/dev-basics.canvas`](examples/kits/dev-basics.canvas), [`examples/kits/python-kit.canvas`](examples/kits/python-kit.canvas), [`examples/kits/repo-sandbox.canvas`](examples/kits/repo-sandbox.canvas)), 5-line composed workspace example ([`examples/composed-workspace.canvas`](examples/composed-workspace.canvas)), updated [`docs/daily-driver.md`](docs/daily-driver.md) with `cargo install --path .`, `taut doctor`, `taut add`, `snapshot_exclude`, `taut reload --dry-run/--undo`, and `taut bundle export/import`. Verified 73/73 tests including [`tests/p6_3_starter_kits.rs`](tests/p6_3_starter_kits.rs).
 
 - [x] **P6.2 — `taut doctor` Host Readiness Check & Guided `taut add`**: Added [`src/doctor.rs`](src/doctor.rs) implementing non-destructive plain-English host diagnostics (`taut doctor`: Landlock ABI, `seccomp-bpf`, rootless cgroup v2 delegation, companion `taut_shim`/`taut_mcp` binaries, bundle store, live daemon/socket permissions, and `systemd --user` unit status) plus Poka-Yoke `taut add` (validates full composed `.canvas`, renders minimal non-default card, prints plain-language permission & risk diff, runs zero-residue `taut verify --node <name>` before atomically updating `.canvas`, supports `--dry-run`/`--no-verify`). Verified 72/72 tests including [`tests/p6_2_doctor_and_add.rs`](tests/p6_2_doctor_and_add.rs).
 

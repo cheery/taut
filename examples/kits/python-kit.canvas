@@ -1,0 +1,13 @@
+# Reusable Starter Kit: Offline Sandboxed Python Tools
+# Include from any workspace via: `include: kits/python-kit.canvas`
+
+node: py-tools
+exec: /usr/bin/python3 -c
+state_dir: /tmp/taut-kit-py
+snapshot_exclude: __pycache__, .venv
+memory_max: 256M
+pids_max: 16
+cpu_max: 100%
+cooldown_ms: 3000
+verify_card: print(sum(range(10)))
+verify_expect: 45
