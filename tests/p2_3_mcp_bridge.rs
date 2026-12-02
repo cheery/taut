@@ -179,6 +179,15 @@ fn mcp_bridge_runs_atomic_steps_and_enforces_human_only_andon_clear() {
             .and_then(JsonValue::as_str),
         Some("taut-mcp")
     );
+    let instructions = init
+        .get("result")
+        .unwrap()
+        .get("instructions")
+        .and_then(JsonValue::as_str)
+        .expect("initialize result must include plain-English instructions");
+    assert!(instructions.contains("taut_status"), "{instructions}");
+    assert!(instructions.contains("taut_inspect"), "{instructions}");
+    assert!(instructions.contains("taut_step"), "{instructions}");
     mcp.send_notification(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
 
     let list = mcp.rpc(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);

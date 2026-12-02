@@ -190,8 +190,14 @@ pub struct NodeSpec {
     pub ro_paths: Vec<PathBuf>,
     /// Additional explicit read-write paths granted under Landlock.
     pub rw_paths: Vec<PathBuf>,
-    /// Whether Landlock blocks TCP bind/connect (false = deny TCP, true = External-Effect net allowed).
+    /// Additional explicit read+execute paths granted under Landlock (e.g. `.venv`, `node_modules/.bin`, `~/.nvm/...`).
+    pub exec_paths: Vec<PathBuf>,
+    /// Whether Landlock allows unrestricted TCP bind/connect (false = deny TCP except declared port rules).
     pub allow_tcp: bool,
+    /// Specific TCP ports allowed for `bind(2)` under Landlock ABI >= 4 while other ports stay blocked.
+    pub tcp_bind: Vec<u16>,
+    /// Specific TCP ports allowed for `connect(2)` under Landlock ABI >= 4 while other ports stay blocked.
+    pub tcp_connect: Vec<u16>,
     pub sandbox: SandboxMode,
     /// Linux seccomp-bpf syscall filter mode (`baseline` by default).
     pub seccomp: SeccompMode,
@@ -236,7 +242,10 @@ impl NodeSpec {
             snapshot_exclude: Vec::new(),
             ro_paths: Vec::new(),
             rw_paths: Vec::new(),
+            exec_paths: Vec::new(),
             allow_tcp: false,
+            tcp_bind: Vec::new(),
+            tcp_connect: Vec::new(),
             sandbox: SandboxMode::Landlock,
             seccomp: SeccompMode::Baseline,
             sha256: None,
@@ -812,7 +821,10 @@ fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, Pa
     let mut snapshot_exclude: Vec<String> = Vec::new();
     let mut ro_paths: Vec<PathBuf> = Vec::new();
     let mut rw_paths: Vec<PathBuf> = Vec::new();
+    let mut exec_paths: Vec<PathBuf> = Vec::new();
     let mut allow_tcp = false;
+    let mut tcp_bind: Vec<u16> = Vec::new();
+    let mut tcp_connect: Vec<u16> = Vec::new();
     let mut sandbox = SandboxMode::Landlock;
     let mut seccomp = SeccompMode::Baseline;
     let mut sha256: Option<String> = None;
@@ -934,7 +946,7 @@ fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, Pa
                         message: "empty 'ro_path' field".to_string(),
                     });
                 }
-                ro_paths.push(PathBuf::from(val));
+                ro_paths.push(expand_tilde_path(val)?);
             }
             "rw_path" => {
                 if val.is_empty() {
@@ -942,10 +954,24 @@ fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, Pa
                         message: "empty 'rw_path' field".to_string(),
                     });
                 }
-                rw_paths.push(PathBuf::from(val));
+                rw_paths.push(expand_tilde_path(val)?);
+            }
+            "exec_path" => {
+                if val.is_empty() {
+                    return Err(ParseError {
+                        message: "empty 'exec_path' field".to_string(),
+                    });
+                }
+                exec_paths.push(expand_tilde_path(val)?);
             }
             "allow_tcp" => {
                 allow_tcp = parse_bool("allow_tcp", val)?;
+            }
+            "tcp_bind" => {
+                parse_tcp_ports("tcp_bind", val, &mut tcp_bind)?;
+            }
+            "tcp_connect" => {
+                parse_tcp_ports("tcp_connect", val, &mut tcp_connect)?;
             }
             "sandbox" => {
                 sandbox = match val {
@@ -1175,10 +1201,11 @@ fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, Pa
             message: format!("node '{name}' sets 'verify_expect' without 'verify_card'"),
         });
     }
-    if seccomp == SeccompMode::Pure && allow_tcp {
+    if seccomp == SeccompMode::Pure && (allow_tcp || !tcp_bind.is_empty() || !tcp_connect.is_empty())
+    {
         return Err(ParseError {
             message: format!(
-                "node '{name}' cannot combine 'seccomp: pure' with 'allow_tcp: true' (pure blocks socket syscalls)"
+                "node '{name}' cannot combine 'seccomp: pure' with TCP access (pure blocks socket syscalls)"
             ),
         });
     }
@@ -1194,7 +1221,10 @@ fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, Pa
         snapshot_exclude,
         ro_paths,
         rw_paths,
+        exec_paths,
         allow_tcp,
+        tcp_bind,
+        tcp_connect,
         sandbox,
         seccomp,
         sha256,
@@ -1236,6 +1266,46 @@ fn parse_bool(field: &str, val: &str) -> Result<bool, ParseError> {
             message: format!("invalid boolean for {field}: '{other}'"),
         }),
     }
+}
+
+fn expand_tilde_path(val: &str) -> Result<PathBuf, ParseError> {
+    if let Some(rest) = val.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").ok_or_else(|| ParseError {
+            message: format!("cannot expand '~/' in '{val}': HOME is not set"),
+        })?;
+        Ok(PathBuf::from(home).join(rest))
+    } else {
+        Ok(PathBuf::from(val))
+    }
+}
+
+fn parse_tcp_ports(field: &str, val: &str, out: &mut Vec<u16>) -> Result<(), ParseError> {
+    let mut added = false;
+    for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let port: u16 = t.parse().map_err(|_| ParseError {
+            message: format!("invalid TCP port '{t}' for {field} (expected 1..=65535)"),
+        })?;
+        if port == 0 {
+            return Err(ParseError {
+                message: format!("invalid TCP port '0' for {field} (expected 1..=65535)"),
+            });
+        }
+        if !out.contains(&port) {
+            out.push(port);
+        }
+        added = true;
+    }
+    if !added {
+        return Err(ParseError {
+            message: format!("empty '{field}' field (expected one or more TCP ports 1..=65535)"),
+        });
+    }
+    out.sort_unstable();
+    Ok(())
 }
 
 /// Parse a byte size like `64M`, `512K`, `2G`, or raw byte integer.
@@ -1645,5 +1715,34 @@ exec: /bin/sh -c
         assert!(dup_err.message.contains("duplicate node 'base'"), "{dup_err}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_exec_path_and_tcp_port_rules_and_rejects_invalid() {
+        let canvas = Canvas::parse(
+            "node: web\n\
+             exec: /bin/sh -c\n\
+             exec_path: /opt/venv\n\
+             exec_path: /opt/node/bin\n\
+             tcp_bind: 5173, 5173\n\
+             tcp_connect: 8000, 5173\n",
+        )
+        .expect("parse exec_path and tcp ports");
+        let web = &canvas.nodes["web"];
+        assert_eq!(
+            web.exec_paths,
+            vec![PathBuf::from("/opt/venv"), PathBuf::from("/opt/node/bin")]
+        );
+        assert!(!web.allow_tcp);
+        assert_eq!(web.tcp_bind, vec![5173]);
+        assert_eq!(web.tcp_connect, vec![5173, 8000]);
+
+        let zero_err = Canvas::parse("node: bad\ncmd: /bin/true\ntcp_bind: 0\n").unwrap_err();
+        assert!(zero_err.message.contains("1..=65535"), "{zero_err}");
+
+        let pure_err =
+            Canvas::parse("node: bad\ncmd: /bin/true\nseccomp: pure\ntcp_bind: 8000\n")
+                .unwrap_err();
+        assert!(pure_err.message.contains("seccomp: pure"), "{pure_err}");
     }
 }

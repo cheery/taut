@@ -293,3 +293,13 @@ Append-only record of verified learnings, invalidated assumptions, environment f
   - Tightened `probe_cgroup_root` to verify write permission on parent/child `cgroup.procs` and `cgroup.freeze` when present on kernel cgroupfs, and annotated all cgroupfs `mkdir`/`write` errors with the exact failing path.
   - Reaped and cleaned up freshly spawned children if `controller.attach` fails (no leaked orphans), prioritized `"cgroup"` hints before Landlock in `diagnose_verify_hint`, and clarified the `controllers=[]` startup message.
 - **Test suite**: 76/76 passing (36 unit including `cgroup_v2_skips_undelegated_controllers_when_empty` + 40 real-process integration tests), 0 external crates, 0 compiler warnings.
+
+## 2026-12-02 — Real-Host UX & Landlock Port/Exec Primitives (`taut_mcp` Instructions, `exec_path:`, `tcp_bind:`/`tcp_connect:`)
+
+- **Real-host feedback from live `agy` + `taut_mcp` dogfooding**:
+  - **Self-describing MCP**: `taut_mcp` previously returned no `instructions` in `initialize` (so lazy-loaded `agy` sessions saw only 28 bare tool names) and used insider jargon in tool descriptions. Added plain-English `instructions` in [`src/bin/taut_mcp.rs`](src/bin/taut_mcp.rs) and self-guiding tool descriptions pointing unfamiliar agents to `taut_status` -> `taut_inspect` -> `taut_step`.
+  - **Node/Vite + Python/FastAPI `.venv` confinement**: Running real web apps without `sandbox: off` or wide-open `allow_tcp: true` needed two Linux Landlock ABI 4+ primitives:
+    1. `exec_path:` (repeatable, `~/`-expanded) granting read+execute (`FS_EXECUTE`) to non-`/usr` runtimes (`.venv` C extensions, `node_modules/.bin`, `~/.nvm/...`) while keeping writes blocked.
+    2. `tcp_bind:` / `tcp_connect:` using kernel `LANDLOCK_RULE_NET_PORT` ([`src/landlock.rs`](src/landlock.rs), [`src/canvas.rs`](src/canvas.rs), [`src/diff.rs`](src/diff.rs), [`src/supervisor/`](src/supervisor/mod.rs)) so localhost dev servers bind/proxy only declared ports while outbound internet (80/443) stays blocked at the kernel boundary.
+  - **Project-scoped setup guide**: Added [`docs/project-canvas-setup.md`](docs/project-canvas-setup.md) documenting workspace-local `.agents/plugins/taut-<project>/` scoping and comparing in-repo `app.canvas` vs. separated approved `~/.config/taut/<project>.canvas`.
+- **Test suite**: 78/78 passing (37 unit + 41 real-process integration tests including [`tests/p6_6_exec_path_and_net_ports.rs`](tests/p6_6_exec_path_and_net_ports.rs)), 0 external crates, 0 compiler warnings.

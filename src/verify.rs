@@ -500,7 +500,7 @@ fn diagnose_verify_hint(
             );
         }
         return Some(
-            "blocked by Landlock sandbox — ensure the node only writes inside $TAUT_STATE_DIR or declare explicit ro_path/rw_path"
+            "blocked by Landlock sandbox — ensure writes stay in $TAUT_STATE_DIR, or declare ro_path/rw_path/exec_path or tcp_bind/tcp_connect"
                 .to_string(),
         );
     }

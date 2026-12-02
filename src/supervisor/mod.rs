@@ -1501,12 +1501,17 @@ impl<C: ProcessController> Supervisor<C> {
                         policy.exec_paths.push(lib_dir);
                     }
                 }
+                policy.exec_paths.extend(spec.exec_paths.iter().cloned());
                 policy.ro_paths.extend(spec.ro_paths.iter().cloned());
                 policy.rw_paths.extend(spec.rw_paths.iter().cloned());
                 if let Some(ref sd) = resolved_state_dir {
                     policy.rw_paths.push(sd.clone());
                 }
                 policy.deny_tcp = !spec.allow_tcp;
+                policy.tcp_bind_ports.extend(spec.tcp_bind.iter().copied());
+                policy
+                    .tcp_connect_ports
+                    .extend(spec.tcp_connect.iter().copied());
                 policy.scope_ipc = true;
                 Some(policy.build_ruleset()?)
             }
@@ -2213,7 +2218,10 @@ fn same_runtime_spec(a: &NodeSpec, b: &NodeSpec) -> bool {
         && a.state_dir == b.state_dir
         && a.ro_paths == b.ro_paths
         && a.rw_paths == b.rw_paths
+        && a.exec_paths == b.exec_paths
         && a.allow_tcp == b.allow_tcp
+        && a.tcp_bind == b.tcp_bind
+        && a.tcp_connect == b.tcp_connect
         && a.sandbox == b.sandbox
         && a.seccomp == b.seccomp
         && a.sha256 == b.sha256

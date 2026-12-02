@@ -406,6 +406,14 @@ impl<C: ProcessController> Supervisor<C> {
         lines.push(format!("sandbox: {sandbox_str}"));
         lines.push(format!("seccomp: {seccomp_str}"));
         lines.push(format!("allow_tcp: {}", spec.allow_tcp));
+        if !spec.tcp_bind.is_empty() {
+            let ports: Vec<String> = spec.tcp_bind.iter().map(u16::to_string).collect();
+            lines.push(format!("tcp_bind: {}", ports.join(", ")));
+        }
+        if !spec.tcp_connect.is_empty() {
+            let ports: Vec<String> = spec.tcp_connect.iter().map(u16::to_string).collect();
+            lines.push(format!("tcp_connect: {}", ports.join(", ")));
+        }
         lines.push(format!("permissions: {}", summarize_node_permissions(spec)));
 
         let state_dir_str = spec
@@ -429,6 +437,7 @@ impl<C: ProcessController> Supervisor<C> {
                 policy.exec_paths.push(lib_dir);
             }
         }
+        policy.exec_paths.extend(spec.exec_paths.iter().cloned());
         policy.ro_paths.extend(spec.ro_paths.iter().cloned());
         policy.rw_paths.extend(spec.rw_paths.iter().cloned());
         if let Some(ref sd) = spec.state_dir {

@@ -18,7 +18,7 @@ Taut starts as a lightweight user-space supervisor daemon on standard Linux rath
 
 ## Status
 
-**Phases 1–6 Complete — 75/75 Tests, Zero External Crates.**
+**Phases 1–6 Complete — 78/78 Tests, Zero External Crates.**
 Rootless Rust Canvas Supervisor with composable `.canvas` files (`include:`, `exec:` shorthand, `taut init`, `taut doctor`, Poka-Yoke `taut add`, reusable `examples/kits/`), `cgroup v2` freeze/thaw, resource budgets & live CPU/memory telemetry (`memory_max`, `pids_max`, `cpu_max`, `cpu.stat`, OOM→Andon), Landlock ABI 8 + static `seccomp-bpf` (`baseline` & strict `pure` profiles) + default-deny `pulls` + SHA-256 binary pinning & OpenSSH-signed portable **Taut Bundles** (`taut pack`, `taut bundle export|sign|verify-sig|import|list|verify` with anti-tar-bomb guards & full manifest digest binding), typed Reactor port/card contracts, per-node `stderr` ring-buffer & zero-silent-errors fault surfacing, live `SOCK_SEQPACKET` control plane ([`docs/control-protocol.md`](docs/control-protocol.md): `status`, `graph`, `inspect`, `top`, `diff`, `reviews`/`approve`/`reject`, `faults`, `logs`, `call`, `react`, `watch`, `reload --dry-run/--undo`, `session`, `checkpoint`), fast `snapshot_exclude` + hardlink-deduplicated single- & multi-node subgraph transactions, `QUIESCE` session resume, zero-residue `taut verify` with plain-language permissions & hints, automated Kaizen `taut replay`, rootless `systemd --user` integration (`taut service`), reusable `taut_shim` adapter, and 28-tool `taut_mcp` stdio MCP bridge (with human-only `approve`/`reject`/`andon-clear`). See [`KANBAN.md`](KANBAN.md), [`docs/daily-driver.md`](docs/daily-driver.md), and [`docs/decisions/`](docs/decisions/README.md).
 
 ### Quick Demos
@@ -49,6 +49,7 @@ Every file in this repository exists for a single purpose (no slack, no duplicat
 - [`KAIZEN.md`](KAIZEN.md) — Cross-session learning log (verified facts, dead ends, standard updates).
 - [`docs/principles.md`](docs/principles.md) — Founding product principles, honest current status, and quality goals.
 - [`docs/daily-driver.md`](docs/daily-driver.md) — Setup guide for running Taut daily via `systemd --user` (`Delegate=yes`) and `taut_mcp`.
+- [`docs/project-canvas-setup.md`](docs/project-canvas-setup.md) — Step-by-step guide (for humans and `agy`) to set up a project-scoped Web App Canvas (`exec_path:`, port-scoped `tcp_bind:`/`tcp_connect:`, workspace-local `.agents/plugins/`, and separated approved `.canvas` option).
 - [`docs/control-protocol.md`](docs/control-protocol.md) — Stable `AF_UNIX` `SOCK_SEQPACKET` control plane protocol for external UIs and tooling.
 - [`docs/decisions/`](docs/decisions/README.md) — Architecture Decision Records (ADRs), created only when a real decision is settled.
 - [`docs/origin.md`](docs/origin.md) — Preserved founding note (Finnish).

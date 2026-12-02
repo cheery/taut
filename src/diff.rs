@@ -209,6 +209,20 @@ pub fn summarize_node_permissions(spec: &NodeSpec) -> String {
 
     if spec.allow_tcp {
         parts.push("internet: allowed (TCP)".to_string());
+    } else if !spec.tcp_bind.is_empty() || !spec.tcp_connect.is_empty() {
+        let mut net_bits = Vec::new();
+        if !spec.tcp_bind.is_empty() {
+            let ports: Vec<String> = spec.tcp_bind.iter().map(u16::to_string).collect();
+            net_bits.push(format!("bind {}", ports.join(",")));
+        }
+        if !spec.tcp_connect.is_empty() {
+            let ports: Vec<String> = spec.tcp_connect.iter().map(u16::to_string).collect();
+            net_bits.push(format!("connect {}", ports.join(",")));
+        }
+        parts.push(format!(
+            "internet: port-scoped ({}; other TCP blocked)",
+            net_bits.join("; ")
+        ));
     } else {
         parts.push("internet: blocked".to_string());
     }
@@ -253,6 +267,14 @@ pub fn summarize_node_permissions(spec: &NodeSpec) -> String {
     if !extra_ro.is_empty() {
         let list: Vec<String> = extra_ro.iter().map(|p| p.display().to_string()).collect();
         parts.push(format!("host_reads: {}", list.join(", ")));
+    }
+    if !spec.exec_paths.is_empty() {
+        let list: Vec<String> = spec
+            .exec_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        parts.push(format!("host_exec: {}", list.join(", ")));
     }
 
     let calls = match &spec.pulls {
@@ -378,6 +400,21 @@ fn detect_added_risks(spec: &NodeSpec) -> Vec<RiskWarning> {
             level: RiskLevel::High,
             message: "grants internet / TCP network access".to_string(),
         });
+    } else {
+        if !spec.tcp_bind.is_empty() {
+            let ports: Vec<String> = spec.tcp_bind.iter().map(u16::to_string).collect();
+            warnings.push(RiskWarning {
+                level: RiskLevel::Warn,
+                message: format!("allows binding TCP port(s): {}", ports.join(", ")),
+            });
+        }
+        if !spec.tcp_connect.is_empty() {
+            let ports: Vec<String> = spec.tcp_connect.iter().map(u16::to_string).collect();
+            warnings.push(RiskWarning {
+                level: RiskLevel::Warn,
+                message: format!("allows connecting to TCP port(s): {}", ports.join(", ")),
+            });
+        }
     }
     for rw in &spec.rw_paths {
         warnings.push(RiskWarning {
@@ -396,6 +433,12 @@ fn detect_added_risks(spec: &NodeSpec) -> Vec<RiskWarning> {
         warnings.push(RiskWarning {
             level: RiskLevel::Warn,
             message: format!("grants read access to host path '{}'", ro.display()),
+        });
+    }
+    for ex in &spec.exec_paths {
+        warnings.push(RiskWarning {
+            level: RiskLevel::Warn,
+            message: format!("grants execute access to host path '{}'", ex.display()),
         });
     }
     if let PullPolicy::AllowList(targets) = &spec.pulls
@@ -442,6 +485,34 @@ fn detect_update_risks(old: &NodeSpec, new: &NodeSpec) -> Vec<RiskWarning> {
             level: RiskLevel::High,
             message: "grants internet / TCP network access (allow_tcp: false -> true)".to_string(),
         });
+    } else if !new.allow_tcp {
+        let added_bind: Vec<String> = new
+            .tcp_bind
+            .iter()
+            .filter(|p| !old.tcp_bind.contains(p))
+            .map(u16::to_string)
+            .collect();
+        if !added_bind.is_empty() {
+            warnings.push(RiskWarning {
+                level: RiskLevel::Warn,
+                message: format!("allows binding new TCP port(s): {}", added_bind.join(", ")),
+            });
+        }
+        let added_conn: Vec<String> = new
+            .tcp_connect
+            .iter()
+            .filter(|p| !old.tcp_connect.contains(p))
+            .map(u16::to_string)
+            .collect();
+        if !added_conn.is_empty() {
+            warnings.push(RiskWarning {
+                level: RiskLevel::Warn,
+                message: format!(
+                    "allows connecting to new TCP port(s): {}",
+                    added_conn.join(", ")
+                ),
+            });
+        }
     }
 
     for rw in &new.rw_paths {
@@ -459,6 +530,14 @@ fn detect_update_risks(old: &NodeSpec, new: &NodeSpec) -> Vec<RiskWarning> {
             warnings.push(RiskWarning {
                 level: RiskLevel::Warn,
                 message: format!("grants read access to host path '{}'", ro.display()),
+            });
+        }
+    }
+    for ex in &new.exec_paths {
+        if !old.exec_paths.contains(ex) {
+            warnings.push(RiskWarning {
+                level: RiskLevel::Warn,
+                message: format!("grants execute access to host path '{}'", ex.display()),
             });
         }
     }
@@ -564,6 +643,12 @@ fn describe_field_changes(old: &NodeSpec, new: &NodeSpec) -> Vec<String> {
     if old.allow_tcp != new.allow_tcp {
         changes.push(format!("allow_tcp: {} -> {}", old.allow_tcp, new.allow_tcp));
     }
+    if old.tcp_bind != new.tcp_bind {
+        changes.push("tcp_bind changed".to_string());
+    }
+    if old.tcp_connect != new.tcp_connect {
+        changes.push("tcp_connect changed".to_string());
+    }
     if old.state_dir != new.state_dir {
         changes.push("state_dir changed".to_string());
     }
@@ -575,6 +660,9 @@ fn describe_field_changes(old: &NodeSpec, new: &NodeSpec) -> Vec<String> {
     }
     if old.rw_paths != new.rw_paths {
         changes.push("rw_path changed".to_string());
+    }
+    if old.exec_paths != new.exec_paths {
+        changes.push("exec_path changed".to_string());
     }
     if old.pulls != new.pulls {
         changes.push(format!(

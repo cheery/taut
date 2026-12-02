@@ -24,6 +24,7 @@ const SYS_LANDLOCK_RESTRICT_SELF: i64 = 446;
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+const LANDLOCK_RULE_NET_PORT: u32 = 2;
 
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const O_PATH: i32 = 0o10000000;
@@ -85,6 +86,12 @@ struct PathBeneathAttr {
     parent_fd: i32,
 }
 
+#[repr(C)]
+struct NetPortAttr {
+    allowed_access: u64,
+    port: u64,
+}
+
 unsafe extern "C" {
     fn syscall(number: i64, ...) -> i64;
     fn prctl(option: i32, ...) -> i32;
@@ -115,6 +122,8 @@ pub struct LandlockPolicy {
     pub ro_paths: Vec<PathBuf>,
     pub rw_paths: Vec<PathBuf>,
     pub deny_tcp: bool,
+    pub tcp_bind_ports: Vec<u16>,
+    pub tcp_connect_ports: Vec<u16>,
     pub scope_ipc: bool,
 }
 
@@ -149,6 +158,8 @@ impl LandlockPolicy {
             ro_paths: Vec::new(),
             rw_paths,
             deny_tcp: true,
+            tcp_bind_ports: Vec::new(),
+            tcp_connect_ports: Vec::new(),
             scope_ipc: true,
         }
     }
@@ -228,6 +239,20 @@ impl LandlockPolicy {
             add_path_rule(&ruleset, p, DIR_RW & handled_fs, FILE_RW & handled_fs)?;
         }
 
+        if handled_net != 0 {
+            let mut port_masks: std::collections::BTreeMap<u16, u64> =
+                std::collections::BTreeMap::new();
+            for &port in &self.tcp_bind_ports {
+                *port_masks.entry(port).or_insert(0) |= NET_BIND_TCP;
+            }
+            for &port in &self.tcp_connect_ports {
+                *port_masks.entry(port).or_insert(0) |= NET_CONNECT_TCP;
+            }
+            for (port, mask) in port_masks {
+                add_net_port_rule(&ruleset, port, mask & handled_net)?;
+            }
+        }
+
         Ok(ruleset)
     }
 }
@@ -294,6 +319,30 @@ fn add_path_rule(
     Ok(())
 }
 
+fn add_net_port_rule(ruleset: &OwnedFd, port: u16, allowed_access: u64) -> io::Result<()> {
+    let attr = NetPortAttr {
+        allowed_access,
+        port: u64::from(port),
+    };
+    let rc = unsafe {
+        syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset.as_raw_fd(),
+            LANDLOCK_RULE_NET_PORT,
+            &attr as *const NetPortAttr,
+            0u32,
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(
+            err.kind(),
+            format!("landlock net port rule (port {port}): {err}"),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_executable(program: &str) -> Option<PathBuf> {
     let p = Path::new(program);
     if p.components().count() > 1 || p.is_absolute() {
@@ -324,6 +373,8 @@ mod tests {
 
         let mut policy = LandlockPolicy::for_component("/bin/true");
         policy.rw_paths.push(tmp.clone());
+        policy.tcp_bind_ports.push(5173);
+        policy.tcp_connect_ports.push(8000);
         let ruleset = policy.build_ruleset().expect("build ruleset");
         assert!(ruleset.as_raw_fd() >= 0);
 
