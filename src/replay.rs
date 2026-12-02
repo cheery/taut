@@ -403,7 +403,7 @@ pub fn replay_from_journal<C: ProcessController>(
             if let Some(spec) = run_canvas.nodes.get(node)
                 && let Some(ref state_dir) = spec.state_dir
             {
-                store.restore(node, state_dir, snap_id)?;
+                store.restore_with_excludes(node, state_dir, snap_id, &spec.snapshot_exclude)?;
                 restored_snapshots.insert(node.clone(), snap_id.clone());
             }
         }

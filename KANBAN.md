@@ -12,17 +12,22 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — Phases 1–5 complete!)*
+*(Empty — ready to pull P6.2.)*
 
 ---
 
 ## Ready (Next Pull)
 
-*(Empty — awaiting live daily-driver feedback or Phase 6 direction.)*
+- [ ] **P6.2 — `taut doctor` Host Readiness Check & Guided `taut add`**: Plain-English environment diagnostics (`taut doctor`) and Poka-Yoke `taut add` (preview plain-language permissions + run `taut verify` before atomically saving `.canvas`).
+- [ ] **P6.3 — Reusable Starter Kits (`examples/kits/`) & Daily-Driver Polish**: Composable `include:` kits verified end-to-end plus install/real-repo guide updates.
+- [ ] **P6.4 — Calm Interactive Canvas UI (`taut ui` / Interactive `taut top`)**: Beginner-friendly interactive local view over `WATCH` + `STATUS` (inspect permissions, pin/unpin, undo, clear Andon without memorizing CLI flags).
+- [ ] *(Discuss before session end: Option C Kanban AI approval/review gate & Option D signed bundles + persistent reload history.)*
 
 ---
 
 ## Done (Verified)
+
+- [x] **P6.1 — Fast Real-Repo Snapshots (`snapshot_exclude` & Hardlink-CoW Deduplication)**: Added declarative `snapshot_exclude:` on Canvas nodes ([`src/canvas.rs`](src/canvas.rs), surfaced in `INSPECT` & `diff`), upgraded [`SnapshotStore`](src/snapshot.rs) with `create_with_excludes` (skipping excluded build/cache/VCS trees like `target`, `node_modules`, `.git` and deduplicating unchanged files against the previous snapshot via byte-verified `fs::hard_link` sharing inodes) and `restore_with_excludes` (always breaking hardlinks via `fs::copy` so live writes never corrupt snapshots, while preserving excluded trees in-place via O(1) `fs::rename`), wired through Supervisor snapshots, single/group transactions, and `taut replay`. Verified 69/69 tests including [`tests/p6_1_repo_snapshots_and_dedup.rs`](tests/p6_1_repo_snapshots_and_dedup.rs).
 
 - [x] **P5.4 — Calm Telemetry & Diagnostics Polish**: Added per-node CPU time accounting ([`src/freezer.rs`](src/freezer.rs): cgroup v2 `cpu.stat` `usage_usec` + `/proc/<pid>/stat` fallback via [`linux::clock_ticks_per_sec`](src/linux.rs)) surfaced in `STATUS`, `taut inspect <node>`, and [`taut top`](src/top.rs) (`CPU` column + aggregated footprint `CPU:`), and enriched [`taut verify`](src/verify.rs) with plain-language `permissions:` summaries, captured per-node `faults:`, and actionable failure `hint:` diagnostics (Landlock/host `rw_path`, `seccomp`, `pulls`, preflight/SHA-256). Verified 67/67 tests including [`tests/p5_4_telemetry_and_verify_diagnostics.rs`](tests/p5_4_telemetry_and_verify_diagnostics.rs).
 

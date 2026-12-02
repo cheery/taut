@@ -328,6 +328,12 @@ impl<C: ProcessController> Supervisor<C> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "none".to_string());
         lines.push(format!("state_dir: {state_dir_str}"));
+        if !spec.snapshot_exclude.is_empty() {
+            lines.push(format!(
+                "snapshot_exclude: {}",
+                spec.snapshot_exclude.join(", ")
+            ));
+        }
 
         // Effective Landlock paths (baseline component paths + declared ro/rw + state_dir).
         let mut policy = LandlockPolicy::for_component(&spec.program);
@@ -710,8 +716,8 @@ impl<C: ProcessController> Supervisor<C> {
                     let label = parts.next().unwrap_or("manual");
                     match self.create_snapshot(node, label) {
                         Ok(meta) => format!(
-                            "OK snapshot\nsnap_id: {}\nnode: {}\nfiles: {}\nbytes: {}",
-                            meta.id, meta.node, meta.files, meta.bytes
+                            "OK snapshot\nsnap_id: {}\nnode: {}\nfiles: {}\nbytes: {}\ndedup_hardlinks: {}",
+                            meta.id, meta.node, meta.files, meta.bytes, meta.dedup_hardlinks
                         ),
                         Err(e) => format!("ERR {e}"),
                     }

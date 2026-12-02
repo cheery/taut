@@ -183,6 +183,9 @@ pub struct NodeSpec {
     pub cooldown: Duration,
     /// Explicit local-state directory granted to this component (`TAUT_STATE_DIR`).
     pub state_dir: Option<PathBuf>,
+    /// Relative paths or directory/file names skipped during snapshots and preserved across restores
+    /// (e.g. `target`, `node_modules`, `.git`).
+    pub snapshot_exclude: Vec<String>,
     /// Additional explicit read-only paths granted under Landlock.
     pub ro_paths: Vec<PathBuf>,
     /// Additional explicit read-write paths granted under Landlock.
@@ -230,6 +233,7 @@ impl NodeSpec {
             pinned: false,
             cooldown: Duration::ZERO,
             state_dir: None,
+            snapshot_exclude: Vec::new(),
             ro_paths: Vec::new(),
             rw_paths: Vec::new(),
             allow_tcp: false,
@@ -805,6 +809,7 @@ fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, Pa
     let mut pinned = false;
     let mut cooldown_ms: u64 = 0;
     let mut state_dir: Option<PathBuf> = None;
+    let mut snapshot_exclude: Vec<String> = Vec::new();
     let mut ro_paths: Vec<PathBuf> = Vec::new();
     let mut rw_paths: Vec<PathBuf> = Vec::new();
     let mut allow_tcp = false;
@@ -901,6 +906,27 @@ fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, Pa
                     });
                 }
                 state_dir = Some(PathBuf::from(val));
+            }
+            "snapshot_exclude" => {
+                for tok in val.split(|c: char| c == ',' || c.is_whitespace()) {
+                    let t = tok.trim().trim_end_matches('/');
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if t.starts_with('/')
+                        || t.contains('\\')
+                        || t.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+                    {
+                        return Err(ParseError {
+                            message: format!(
+                                "invalid snapshot_exclude pattern '{t}' (must be a clean relative path or name)"
+                            ),
+                        });
+                    }
+                    if !snapshot_exclude.iter().any(|x| x == t) {
+                        snapshot_exclude.push(t.to_string());
+                    }
+                }
             }
             "ro_path" => {
                 if val.is_empty() {
@@ -1165,6 +1191,7 @@ fn parse_card(lines: &[&str], source_file: Option<&Path>) -> Result<NodeSpec, Pa
         pinned,
         cooldown: Duration::ZERO.max(Duration::from_millis(cooldown_ms)),
         state_dir,
+        snapshot_exclude,
         ro_paths,
         rw_paths,
         allow_tcp,

@@ -154,11 +154,13 @@ impl<C: ProcessController> Supervisor<C> {
             _ => None,
         };
 
-        let result = self
-            .snapshots
-            .as_mut()
-            .unwrap()
-            .create(node, &state_dir, label);
+        let excludes = self.nodes[idx].spec.snapshot_exclude.clone();
+        let result = self.snapshots.as_mut().unwrap().create_with_excludes(
+            node,
+            &state_dir,
+            label,
+            &excludes,
+        );
 
         if let Some(pid) = paused_pid
             && let Err(e) = self.controller.thaw(node, pid)
@@ -206,10 +208,13 @@ impl<C: ProcessController> Supervisor<C> {
         let was_pinned = self.nodes[idx].pinned;
         self.stop_and_reap_single(idx)?;
 
-        self.snapshots
-            .as_ref()
-            .unwrap()
-            .restore(node, &state_dir, snap_id)?;
+        let excludes = self.nodes[idx].spec.snapshot_exclude.clone();
+        self.snapshots.as_ref().unwrap().restore_with_excludes(
+            node,
+            &state_dir,
+            snap_id,
+            &excludes,
+        )?;
 
         self.last_snapshots
             .insert(node.to_string(), snap_id.to_string());
@@ -306,8 +311,14 @@ impl<C: ProcessController> Supervisor<C> {
         let label = format!("tx{tx_id}-base");
         let mut base_snaps: BTreeMap<String, String> = BTreeMap::new();
         let mut snap_err: Option<io::Error> = None;
-        for (_, name, state_dir) in &unique_indices {
-            match self.snapshots.as_mut().unwrap().create(name, state_dir, &label) {
+        for (idx, name, state_dir) in &unique_indices {
+            let excludes = &self.nodes[*idx].spec.snapshot_exclude;
+            match self
+                .snapshots
+                .as_mut()
+                .unwrap()
+                .create_with_excludes(name, state_dir, &label, excludes)
+            {
                 Ok(meta) => {
                     base_snaps.insert(name.clone(), meta.id);
                 }
@@ -429,8 +440,14 @@ impl<C: ProcessController> Supervisor<C> {
         let label = format!("tx{tx_id}-commit");
         let mut commit_snaps: BTreeMap<String, String> = BTreeMap::new();
         let mut snap_err: Option<io::Error> = None;
-        for (_, name, state_dir) in &targets {
-            match self.snapshots.as_mut().unwrap().create(name, state_dir, &label) {
+        for (idx, name, state_dir) in &targets {
+            let excludes = &self.nodes[*idx].spec.snapshot_exclude;
+            match self
+                .snapshots
+                .as_mut()
+                .unwrap()
+                .create_with_excludes(name, state_dir, &label, excludes)
+            {
                 Ok(meta) => {
                     commit_snaps.insert(name.clone(), meta.id);
                 }
@@ -508,12 +525,13 @@ impl<C: ProcessController> Supervisor<C> {
         }
 
         // 2. Restore every participating node's state_dir from its baseline snapshot.
-        for (_, name, state_dir, base_snap) in &to_restore {
+        for (idx, name, state_dir, base_snap) in &to_restore {
+            let excludes = &self.nodes[*idx].spec.snapshot_exclude;
             if let Err(e) = self
                 .snapshots
                 .as_ref()
                 .unwrap()
-                .restore(name, state_dir, base_snap)
+                .restore_with_excludes(name, state_dir, base_snap, excludes)
             {
                 self.active_txs.insert(tx_id, tx);
                 return Err(e);

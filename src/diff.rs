@@ -567,6 +567,9 @@ fn describe_field_changes(old: &NodeSpec, new: &NodeSpec) -> Vec<String> {
     if old.state_dir != new.state_dir {
         changes.push("state_dir changed".to_string());
     }
+    if old.snapshot_exclude != new.snapshot_exclude {
+        changes.push("snapshot_exclude changed".to_string());
+    }
     if user_ro_paths(old) != user_ro_paths(new) {
         changes.push("ro_path changed".to_string());
     }
