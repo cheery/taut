@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use taut::bundle::{
-    PackOptions, default_store_dir, list_bundles, pack_bundle, resolve_bundle_ref,
-    verify_bundle_dir,
+    PackOptions, default_store_dir, export_bundle_tar, import_bundle_tar, list_bundles,
+    load_bundle_manifest, pack_bundle, resolve_bundle_ref, verify_bundle_dir,
 };
 use taut::canvas::{Canvas, ResourceLimits};
 use taut::control::{default_socket_path, open_watch, pull_external, recv_watch_card, send_command};
@@ -364,60 +364,9 @@ fn main() -> io::Result<()> {
         }
         Some("service") => run_service_cmd(&args[2..]),
         Some("pack") => run_pack_cmd(&args[2..]),
-        Some("bundles") => {
-            let store = match parse_flag(&args[2..], "--store") {
-                Some(d) => PathBuf::from(d),
-                None => default_store_dir()?,
-            };
-            let items = list_bundles(&store)?;
-            if items.is_empty() {
-                println!("bundles: 0\nstore: {}", store.display());
-            } else {
-                let mut cards = vec![format!(
-                    "bundles: {}\nstore: {}",
-                    items.len(),
-                    store.display()
-                )];
-                for (path, m) in items {
-                    cards.push(format!(
-                        "name: {}\nbundle: sha256:{}\nentry: {}\nfiles: {}\nhas_libs: {}\npath: {}",
-                        m.name,
-                        m.bundle_sha256,
-                        m.entry,
-                        m.files.len(),
-                        m.has_libs,
-                        path.display()
-                    ));
-                }
-                println!("{}", cards.join("\n\n"));
-            }
-            Ok(())
-        }
-        Some("bundle-verify") => {
-            let target = require_arg(
-                &args,
-                2,
-                "taut bundle-verify <sha256:<hex>|dir> [--store <dir>]",
-            )?;
-            let store = parse_flag(&args[3..], "--store").map(PathBuf::from);
-            let (dir, expected) = resolve_bundle_ref(target, store.as_deref())?;
-            match verify_bundle_dir(&dir, expected.as_deref()) {
-                Ok(m) => {
-                    println!(
-                        "bundle_verify: pass\nname: {}\nbundle: sha256:{}\nfiles: {}\npath: {}",
-                        m.name,
-                        m.bundle_sha256,
-                        m.files.len(),
-                        dir.display()
-                    );
-                    Ok(())
-                }
-                Err(e) => {
-                    println!("bundle_verify: fail\nerror: {e}\npath: {}", dir.display());
-                    std::process::exit(1);
-                }
-            }
-        }
+        Some("bundle") => run_bundle_cmd(&args[2..]),
+        Some("bundles") => run_bundle_list(&args[2..]),
+        Some("bundle-verify") => run_bundle_verify(&args[2..]),
         Some("mcp-config") => {
             let sock = sock_from_args(&args[2..]);
             let mcp_bin = match parse_flag(&args[2..], "--bin") {
@@ -461,6 +410,8 @@ fn print_usage() {
     eprintln!("  taut tx-begin <n1> [n2...] | tx-begin-subgraph <root> | tx-commit <n|id> | tx-rollback <n|id> [--sock <path>]");
     eprintln!("  taut journal <log_file> | hash <binary> | mcp-config [--sock <path>]");
     eprintln!("  taut pack <binary> --name <name> [--store <dir>] [--args <str>] [--lib <so>]* [--asset <file>]* [--bundle-libs] [--verify-card <card>] [--verify-expect <str>]");
+    eprintln!("  taut bundle export <sha256:<hex>|dir> [--out <file.tar>] [--store <dir>]");
+    eprintln!("  taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>]");
     eprintln!("  taut bundles [--store <dir>] | bundle-verify <sha256:<hex>|dir> [--store <dir>]");
     eprintln!("  taut service render|install <canvas_file> [--name <unit>] [--unit-dir <dir>] [--state-dir <dir>] [--sock <path>] [--enable]");
     eprintln!("  taut service uninstall [--name <unit>] [--unit-dir <dir>]");
@@ -650,6 +601,131 @@ verify_expect: hello
     println!("     taut top");
     println!("     taut call notes \"echo hello > note.txt && cat note.txt\"");
     Ok(())
+}
+
+fn run_bundle_cmd(args: &[String]) -> io::Result<()> {
+    let usage = "taut bundle <export|import|list|verify> ...";
+    match args.first().map(String::as_str) {
+        Some("export") => {
+            let target = args.get(1).map(String::as_str).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: taut bundle export <sha256:<hex>|dir> [--out <file.tar>] [--store <dir>]",
+                )
+            })?;
+            let flags = &args[2..];
+            let store = parse_flag(flags, "--store").map(PathBuf::from);
+            let (dir, expected) = resolve_bundle_ref(target, store.as_deref())?;
+            let out_path = match parse_flag(flags, "--out") {
+                Some(p) => PathBuf::from(p),
+                None => {
+                    let manifest = load_bundle_manifest(&dir)?;
+                    let short = &manifest.bundle_sha256[..manifest.bundle_sha256.len().min(12)];
+                    PathBuf::from(format!("{}-{short}.taut.tar", manifest.name))
+                }
+            };
+            let exported = export_bundle_tar(&dir, expected.as_deref(), &out_path)?;
+            println!(
+                "bundle_export: ok\nname: {}\nbundle: sha256:{}\narchive: {}\narchive_bytes: {}\narchive_sha256: {}\nfiles: {}",
+                exported.manifest.name,
+                exported.manifest.bundle_sha256,
+                exported.archive_path.display(),
+                exported.archive_bytes,
+                exported.archive_sha256,
+                exported.manifest.files.len()
+            );
+            Ok(())
+        }
+        Some("import") => {
+            let archive = args.get(1).map(PathBuf::from).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "usage: taut bundle import <file.tar> [--store <dir>] [--expect <sha256:<hex>>]",
+                )
+            })?;
+            let flags = &args[2..];
+            let store = match parse_flag(flags, "--store") {
+                Some(d) => PathBuf::from(d),
+                None => default_store_dir()?,
+            };
+            let expected = parse_flag(flags, "--expect");
+            let imported = import_bundle_tar(&archive, &store, expected)?;
+            println!(
+                "bundle_import: ok\nname: {}\nbundle: sha256:{}\nentry: {}\nfiles: {}\nbytes: {}\ndeduplicated: {}\npath: {}",
+                imported.manifest.name,
+                imported.manifest.bundle_sha256,
+                imported.manifest.entry,
+                imported.manifest.files.len(),
+                imported.total_bytes,
+                imported.deduplicated,
+                imported.dir.display()
+            );
+            Ok(())
+        }
+        Some("list") => run_bundle_list(&args[1..]),
+        Some("verify") => run_bundle_verify(&args[1..]),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("usage: {usage}"),
+        )),
+    }
+}
+
+fn run_bundle_list(args: &[String]) -> io::Result<()> {
+    let store = match parse_flag(args, "--store") {
+        Some(d) => PathBuf::from(d),
+        None => default_store_dir()?,
+    };
+    let items = list_bundles(&store)?;
+    if items.is_empty() {
+        println!("bundles: 0\nstore: {}", store.display());
+    } else {
+        let mut cards = vec![format!(
+            "bundles: {}\nstore: {}",
+            items.len(),
+            store.display()
+        )];
+        for (path, m) in items {
+            cards.push(format!(
+                "name: {}\nbundle: sha256:{}\nentry: {}\nfiles: {}\nhas_libs: {}\npath: {}",
+                m.name,
+                m.bundle_sha256,
+                m.entry,
+                m.files.len(),
+                m.has_libs,
+                path.display()
+            ));
+        }
+        println!("{}", cards.join("\n\n"));
+    }
+    Ok(())
+}
+
+fn run_bundle_verify(args: &[String]) -> io::Result<()> {
+    let target = args.first().map(String::as_str).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: taut bundle-verify <sha256:<hex>|dir> [--store <dir>]",
+        )
+    })?;
+    let store = parse_flag(&args[1..], "--store").map(PathBuf::from);
+    let (dir, expected) = resolve_bundle_ref(target, store.as_deref())?;
+    match verify_bundle_dir(&dir, expected.as_deref()) {
+        Ok(m) => {
+            println!(
+                "bundle_verify: pass\nname: {}\nbundle: sha256:{}\nfiles: {}\npath: {}",
+                m.name,
+                m.bundle_sha256,
+                m.files.len(),
+                dir.display()
+            );
+            Ok(())
+        }
+        Err(e) => {
+            println!("bundle_verify: fail\nerror: {e}\npath: {}", dir.display());
+            std::process::exit(1);
+        }
+    }
 }
 
 fn run_pack_cmd(args: &[String]) -> io::Result<()> {

@@ -100,9 +100,9 @@ Every principle below is tracked honestly against **what is verified today** and
 
 - **Verified today**:
   - Declarative `.canvas` files fully describe nodes, ports, wires, Landlock bounds, resource budgets, and WIP limits.
-  - **Content-Addressed Taut Bundles** ([`src/bundle.rs`](../src/bundle.rs), `taut pack`, `taut bundles`, `taut bundle-verify`, `bundle: sha256:<digest>`): compact, zero-lock-in `store/sha256-<merkle>/` directories bundling executable, optional non-core `.so` libraries (`--bundle-libs`, auto-wired via `LD_LIBRARY_PATH` + Landlock `exec_paths`), read-only `share/` assets (`TAUT_BUNDLE_DIR`), and inherited manifest defaults — verified cryptographically before `execve` with zero userns/AppArmor friction.
+  - **Content-Addressed Taut Bundles** ([`src/bundle.rs`](../src/bundle.rs), `taut pack`, `taut bundle export|import|list|verify`, `bundle: sha256:<digest>`): compact, zero-lock-in `store/sha256-<merkle>/` directories and deterministic single-file POSIX `.tar` archives bundling executable, optional non-core `.so` libraries (`--bundle-libs`, auto-wired via `LD_LIBRARY_PATH` + Landlock `exec_paths`), read-only `share/` assets (`TAUT_BUNDLE_DIR`), and cryptographically bound manifest metadata — verified before import and `execve` with zero userns/AppArmor friction.
 - **Open goals**:
-  - Optional archive export/import (`taut bundle export/import` `.tar`) for single-file transfer between machines.
+  - Optional cryptographic signatures / trust rings when sharing bundles across untrusted networks.
 
 ## 12. Calm Computing & Energy Efficiency
 *Respect human attention and machine energy: zero background noise, zero runaway WIP.*

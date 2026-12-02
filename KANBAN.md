@@ -12,18 +12,19 @@ Strict WIP limit: **1 item** in `In Progress`. Pull from `Ready` only when `In P
 
 ## In Progress (WIP Limit: 1)
 
-*(Empty — ready to pull P5.3.)*
+*(Empty — ready to pull P5.4.)*
 
 ---
 
 ## Ready (Next Pull)
 
-- [ ] **P5.3 — Single-File Portable Bundles (`taut bundle export` / `import`)**: Export/import content-addressed Taut bundles as plain verifiable `.tar` archives with full Merkle integrity verification.
 - [ ] **P5.4 — Calm Telemetry & Diagnostics Polish**: Surface per-node CPU time in `taut top` and `taut inspect`, and enrich `taut verify` failure diagnostics.
 
 ---
 
 ## Done (Verified)
+
+- [x] **P5.3 — Single-File Portable Bundles (`taut bundle export` / `import`)**: Added zero-dependency pure-Rust POSIX `ustar` `.tar` exporter & importer ([`src/bundle.rs`](src/bundle.rs): `export_bundle_tar`, `import_bundle_tar`), deterministic reproducible archives verified readable by standard Linux `tar -tf`, strict Poka-Yoke import hardening (rejecting corrupted checksums, symlinks/special files, path traversal, duplicate entries, unlisted smuggled files, and leaving zero staging residue on failure), upgraded `BundleManifest::compute_digest()` to cryptographically bind ALL manifest metadata (`args`, `verify_card`, budgets) plus file hashes, and added `taut bundle export|import|list|verify` CLI in [`src/main.rs`](src/main.rs). Verified 65/65 tests including [`tests/p5_3_bundle_export_import.rs`](tests/p5_3_bundle_export_import.rs).
 
 - [x] **P5.2 — Safe Canvas Reload Preview, Plain-Language Capability Diff & One-Step Undo**: Added [`src/diff.rs`](src/diff.rs) (`diff_canvases`, `summarize_node_permissions`, `[HIGH]`/`[WARN]` plain-language escalation warnings for `sandbox: off`, `seccomp` weakening, `allow_tcp`, host `rw_path`/`ro_path`, `pulls`, unpinned hashes, and raised budgets), `Supervisor::preview_reload`, bounded 16-generation `canvas_history` + `Supervisor::undo_reload`, stale-process confinement restart on runtime-spec change, retired-node Poka-Yoke blocking `PIN`/`PULL`, plain-language `permissions:` in `INSPECT`, `DIFF`/`RELOAD_DRY_RUN`/`RELOAD_UNDO` control commands, `taut diff` (live & offline 2-file), `taut reload --dry-run` / `--undo` CLI, and read-only `taut_diff` MCP tool. Verified 63/63 tests including [`tests/p5_2_safe_reload_diff_and_undo.rs`](tests/p5_2_safe_reload_diff_and_undo.rs).
 

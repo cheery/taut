@@ -12,14 +12,16 @@
 //! ```
 //!
 //! Every file under `bin/`, `lib/`, and `share/` is SHA-256 hashed; the deterministic root
-//! `bundle_sha256` is the SHA-256 of the sorted `<rel_path>\0<file_sha256>\n` index.
+//! `bundle_sha256` hashes the canonical manifest body (all metadata fields plus the sorted
+//! `file.<rel_path>: <file_sha256>` table), binding both metadata and file payloads cryptographically.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::io;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sha256::{resolve_executable, sha256_bytes, sha256_file};
 
@@ -45,11 +47,14 @@ pub struct BundleManifest {
 }
 
 impl BundleManifest {
-    pub fn render(&self) -> String {
+    /// Deterministic canonical body hashed to produce `bundle_sha256`.
+    /// Covers all manifest metadata (`version`, `name`, `entry`, `args`, `has_libs`, verify
+    /// contracts, resource budgets) AND the sorted per-file SHA-256 table so tampering with ANY
+    /// manifest field or any bundled file immediately invalidates `bundle_sha256`.
+    pub fn canonical_body(&self) -> String {
         let mut lines = vec![
             format!("version: {}", self.version),
             format!("name: {}", self.name),
-            format!("bundle_sha256: {}", self.bundle_sha256),
             format!("entry: {}", self.entry),
             format!("entry_sha256: {}", self.entry_sha256),
             format!("has_libs: {}", self.has_libs),
@@ -77,6 +82,18 @@ impl BundleManifest {
         }
         lines.push(String::new());
         lines.join("\n")
+    }
+
+    pub fn compute_digest(&self) -> String {
+        sha256_bytes(self.canonical_body().as_bytes())
+    }
+
+    pub fn render(&self) -> String {
+        format!(
+            "bundle_sha256: {}\n{}",
+            self.bundle_sha256,
+            self.canonical_body()
+        )
     }
 
     pub fn parse(src: &str) -> io::Result<Self> {
@@ -222,6 +239,14 @@ pub struct PackedBundle {
     pub dir: PathBuf,
     pub total_bytes: u64,
     pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportedBundle {
+    pub manifest: BundleManifest,
+    pub archive_path: PathBuf,
+    pub archive_bytes: u64,
+    pub archive_sha256: String,
 }
 
 /// Default content-addressed bundle store (`$TAUT_STORE`, `$XDG_DATA_HOME/taut/store`,
@@ -370,12 +395,11 @@ pub fn pack_bundle(opts: &PackOptions) -> io::Result<PackedBundle> {
         }
     }
 
-    // 4. Compute deterministic Merkle root `bundle_sha256` over all packed files.
-    let bundle_sha256 = compute_bundle_digest(&files);
-    let manifest = BundleManifest {
+    // 4. Compute deterministic Merkle root `bundle_sha256` covering all metadata & packed files.
+    let mut manifest = BundleManifest {
         version: 1,
         name: opts.name.clone(),
-        bundle_sha256: bundle_sha256.clone(),
+        bundle_sha256: String::new(),
         entry: entry_rel,
         entry_sha256,
         args: opts.args.clone(),
@@ -387,6 +411,8 @@ pub fn pack_bundle(opts: &PackOptions) -> io::Result<PackedBundle> {
         cpu_max: opts.cpu_max.clone(),
         files,
     };
+    let bundle_sha256 = manifest.compute_digest();
+    manifest.bundle_sha256 = bundle_sha256.clone();
     fs::write(staging.join("manifest.card"), manifest.render())?;
 
     // 5. Commit atomically to `<store>/sha256-<bundle_sha256>/` (deduplicating identical bundles).
@@ -464,7 +490,7 @@ pub fn verify_bundle_dir(
         ));
     }
 
-    let computed_root = compute_bundle_digest(&manifest.files);
+    let computed_root = manifest.compute_digest();
     if computed_root != manifest.bundle_sha256 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -529,6 +555,531 @@ pub fn compute_bundle_digest(files: &BTreeMap<String, String>) -> String {
         index.push(b'\n');
     }
     sha256_bytes(&index)
+}
+
+/// Export a verified content-addressed Taut bundle into a deterministic, standard POSIX `ustar`
+/// `.tar` archive (`sha256-<merkle>/manifest.card`, `bin/...`, `lib/...`, `share/...`).
+///
+/// Verifies every file and the Merkle digest before exporting, writes atomically via a sibling
+/// temporary file, and produces reproducible archives (sorted entries, normalized metadata).
+pub fn export_bundle_tar(
+    bundle_dir: &Path,
+    expected_bundle_sha256: Option<&str>,
+    out_path: &Path,
+) -> io::Result<ExportedBundle> {
+    let manifest = verify_bundle_dir(bundle_dir, expected_bundle_sha256)?;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp-{}-{nonce}",
+        out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bundle.tar"),
+        std::process::id()
+    );
+    let tmp_path = out_path
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    let root_prefix = format!("sha256-{}", manifest.bundle_sha256);
+
+    let write_res = (|| -> io::Result<()> {
+        let mut out = File::create(&tmp_path)?;
+
+        // 1. Write deterministic manifest.card first.
+        let manifest_path = bundle_dir.join("manifest.card");
+        write_tar_file_entry(&mut out, &format!("{root_prefix}/manifest.card"), &manifest_path, 0o644)?;
+
+        // 2. Write every verified bundle file in deterministic sorted order.
+        for rel in manifest.files.keys() {
+            let src = bundle_dir.join(rel);
+            let mode = if rel.starts_with("bin/") || rel.starts_with("lib/") {
+                0o755
+            } else {
+                0o644
+            };
+            write_tar_file_entry(&mut out, &format!("{root_prefix}/{rel}"), &src, mode)?;
+        }
+
+        // 3. Standard POSIX tar EOF: two 512-byte zero blocks.
+        let eof = [0u8; 1024];
+        out.write_all(&eof)?;
+        out.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    fs::rename(&tmp_path, out_path)?;
+    let archive_bytes = fs::metadata(out_path)?.len();
+    let archive_sha256 = sha256_file(out_path)?;
+
+    Ok(ExportedBundle {
+        manifest,
+        archive_path: out_path.to_path_buf(),
+        archive_bytes,
+        archive_sha256,
+    })
+}
+
+struct StagingCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Import a single-file POSIX `ustar` `.tar` bundle into `store_dir`.
+///
+/// Enforces strict Poka-Yoke safety:
+/// - Rejects corrupted tar checksums, symlinks/hardlinks/special files, path traversal (`..`),
+///   duplicate archive entries, unexpected files outside `manifest.card`/`bin/`/`lib/`/`share/`,
+///   and unlisted smuggled files.
+/// - Verifies every file SHA-256 and the Merkle root `bundle_sha256` (plus optional
+///   `expected_bundle_sha256`) inside an isolated staging directory before atomically committing
+///   into `<store_dir>/sha256-<merkle>/`.
+pub fn import_bundle_tar(
+    archive_path: &Path,
+    store_dir: &Path,
+    expected_bundle_sha256: Option<&str>,
+) -> io::Result<PackedBundle> {
+    let expected_norm = match expected_bundle_sha256 {
+        Some(raw) => {
+            let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+            Some(validate_hex64("expect", hex)?)
+        }
+        None => None,
+    };
+
+    fs::create_dir_all(store_dir)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = store_dir.join(format!(".staging-import-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&staging)?;
+    let mut guard = StagingCleanupGuard::new(staging.clone());
+
+    let mut file = File::open(archive_path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to open bundle archive '{}': {e}", archive_path.display()),
+        )
+    })?;
+
+    let mut seen_files: BTreeSet<String> = BTreeSet::new();
+    let mut total_bytes: u64 = 0;
+    let mut header = [0u8; 512];
+    let mut top_prefix: Option<String> = None;
+
+    loop {
+        let got = read_exact_or_eof(&mut file, &mut header)?;
+        if got == 0 {
+            break;
+        }
+        if got < 512 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated tar header in bundle archive",
+            ));
+        }
+        if header.iter().all(|&b| b == 0) {
+            // Reached end-of-archive zero block.
+            break;
+        }
+
+        verify_tar_checksum(&header)?;
+        let raw_name = parse_tar_path(&header)?;
+        let size = parse_tar_octal(&header[124..136], "size")?;
+        let mode_raw = parse_tar_octal(&header[100..108], "mode")? as u32;
+        let typeflag = header[156];
+
+        match typeflag {
+            b'5' => {
+                // Directory entry: validate path safety and skip (directories are created on demand).
+                let _ = normalize_tar_bundle_path(&raw_name, true, &mut top_prefix)?;
+                skip_tar_payload(&mut file, size)?;
+                continue;
+            }
+            b'0' | 0 => {
+                let rel = normalize_tar_bundle_path(&raw_name, false, &mut top_prefix)?;
+                if !seen_files.insert(rel.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("duplicate entry '{rel}' in bundle archive"),
+                    ));
+                }
+                let dst = staging.join(&rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                copy_exact_tar_payload(&mut file, &dst, size)?;
+                let sanitized_mode = if rel.starts_with("bin/") || rel.starts_with("lib/") {
+                    0o755
+                } else if mode_raw & 0o111 != 0 && rel != "manifest.card" {
+                    0o755
+                } else {
+                    0o644
+                };
+                fs::set_permissions(&dst, fs::Permissions::from_mode(sanitized_mode))?;
+                if rel != "manifest.card" {
+                    total_bytes += size;
+                }
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unsupported or unsafe tar entry type '{}' for '{}' (only regular files and directories are allowed)",
+                        other as char, raw_name
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !seen_files.contains("manifest.card") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bundle archive missing required 'manifest.card'",
+        ));
+    }
+
+    // Cryptographically verify every file and the Merkle root BEFORE touching the store.
+    let manifest = verify_bundle_dir(&staging, expected_norm.as_deref())?;
+
+    // Reject any extra unlisted files smuggled into the archive.
+    for rel in &seen_files {
+        if rel != "manifest.card" && !manifest.files.contains_key(rel) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("bundle archive contains unlisted file '{rel}' not declared in manifest.card"),
+            ));
+        }
+    }
+
+    let final_dir = store_dir.join(format!("sha256-{}", manifest.bundle_sha256));
+    if final_dir.is_dir() {
+        verify_bundle_dir(&final_dir, Some(&manifest.bundle_sha256))?;
+        // Staging cleaned up automatically when `guard` drops.
+        return Ok(PackedBundle {
+            manifest,
+            dir: final_dir,
+            total_bytes,
+            deduplicated: true,
+        });
+    }
+
+    fs::rename(&staging, &final_dir)?;
+    guard.disarm();
+    Ok(PackedBundle {
+        manifest,
+        dir: final_dir,
+        total_bytes,
+        deduplicated: false,
+    })
+}
+
+fn write_tar_file_entry(
+    out: &mut File,
+    archive_path: &str,
+    src_path: &Path,
+    mode: u32,
+) -> io::Result<()> {
+    let size = fs::metadata(src_path)?.len();
+    let header = build_ustar_header(archive_path, size, mode)?;
+    out.write_all(&header)?;
+
+    let mut src = File::open(src_path)?;
+    let mut buf = [0u8; 65536];
+    let mut written = 0u64;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        written += n as u64;
+    }
+    if written != size {
+        return Err(io::Error::other(format!(
+            "file '{}' changed size during tar export ({written} != {size})",
+            src_path.display()
+        )));
+    }
+    let rem = (size % 512) as usize;
+    if rem != 0 {
+        let pad = [0u8; 512];
+        out.write_all(&pad[..512 - rem])?;
+    }
+    Ok(())
+}
+
+fn build_ustar_header(path: &str, size: u64, mode: u32) -> io::Result<[u8; 512]> {
+    let (prefix, name) = split_ustar_path(path)?;
+    let mut h = [0u8; 512];
+
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    write_octal_field(&mut h[100..108], mode as u64)?;
+    write_octal_field(&mut h[108..116], 0)?; // uid
+    write_octal_field(&mut h[116..124], 0)?; // gid
+    write_octal_field(&mut h[124..136], size)?;
+    write_octal_field(&mut h[136..148], 0)?; // mtime (deterministic)
+    h[148..156].fill(b' '); // checksum placeholder
+    h[156] = b'0'; // regular file
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    if !prefix.is_empty() {
+        h[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    }
+
+    let cksum: u32 = h.iter().map(|&b| b as u32).sum();
+    let cksum_str = format!("{cksum:06o}\0 ");
+    h[148..156].copy_from_slice(cksum_str.as_bytes());
+    Ok(h)
+}
+
+fn split_ustar_path(path: &str) -> io::Result<(&str, &str)> {
+    if path.len() <= 100 {
+        return Ok(("", path));
+    }
+    // Find a '/' split point where prefix <= 155 bytes and name <= 100 bytes.
+    for (idx, ch) in path.char_indices().rev() {
+        if ch == '/' {
+            let prefix = &path[..idx];
+            let name = &path[idx + 1..];
+            if !name.is_empty() && prefix.len() <= 155 && name.len() <= 100 {
+                return Ok((prefix, name));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("bundle tar path exceeds POSIX ustar limit: '{path}'"),
+    ))
+}
+
+fn write_octal_field(dst: &mut [u8], val: u64) -> io::Result<()> {
+    let width = dst.len() - 1;
+    let formatted = format!("{val:0width$o}", width = width);
+    if formatted.len() > width {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("value {val} exceeds tar octal field width {width}"),
+        ));
+    }
+    dst[..width].copy_from_slice(formatted.as_bytes());
+    dst[width] = 0;
+    Ok(())
+}
+
+fn verify_tar_checksum(h: &[u8; 512]) -> io::Result<()> {
+    let expected = parse_tar_octal(&h[148..156], "checksum")?;
+    let mut sum: u64 = 0;
+    for (i, &b) in h.iter().enumerate() {
+        if (148..156).contains(&i) {
+            sum += b' ' as u64;
+        } else {
+            sum += b as u64;
+        }
+    }
+    if sum != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupted tar header checksum (expected {expected:o}, computed {sum:o})"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_tar_octal(field: &[u8], label: &str) -> io::Result<u64> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let s = std::str::from_utf8(&field[..end])
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-UTF-8 tar {label} field"),
+            )
+        })?
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid octal tar {label} '{s}'"),
+        )
+    })
+}
+
+fn parse_tar_path(h: &[u8; 512]) -> io::Result<String> {
+    let name_end = h[..100].iter().position(|&b| b == 0).unwrap_or(100);
+    let name = std::str::from_utf8(&h[..name_end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 tar entry name"))?;
+    let is_ustar = &h[257..262] == b"ustar";
+    if is_ustar {
+        let pre_end = h[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        if pre_end > 0 {
+            let prefix = std::str::from_utf8(&h[345..345 + pre_end]).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 tar ustar prefix")
+            })?;
+            return Ok(format!("{prefix}/{name}"));
+        }
+    }
+    Ok(name.to_string())
+}
+
+fn normalize_tar_bundle_path(
+    raw: &str,
+    is_dir: bool,
+    top_prefix: &mut Option<String>,
+) -> io::Result<String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsafe tar entry path '{raw}'"),
+        ));
+    }
+    let mut s = raw.trim_start_matches("./");
+    if is_dir {
+        s = s.trim_end_matches('/');
+    }
+    if s.split('/').any(|part| part == "..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("path traversal rejected in tar entry '{raw}'"),
+        ));
+    }
+    if is_dir && s.is_empty() {
+        return Ok(String::new());
+    }
+
+    // Strip a consistent top-level `sha256-<64-hex>/` wrapper directory if present.
+    let stripped = if let Some((first, rest)) = s.split_once('/') {
+        if let Some(hex) = first.strip_prefix("sha256-")
+            && validate_hex64("tar_prefix", hex).is_ok()
+        {
+            match top_prefix {
+                Some(prev) if prev != first => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("inconsistent top-level bundle directories '{prev}' vs '{first}'"),
+                    ));
+                }
+                None => *top_prefix = Some(first.to_string()),
+                _ => {}
+            }
+            rest
+        } else {
+            s
+        }
+    } else if is_dir
+        && let Some(hex) = s.strip_prefix("sha256-")
+        && validate_hex64("tar_prefix", hex).is_ok()
+    {
+        if top_prefix.is_none() {
+            *top_prefix = Some(s.to_string());
+        }
+        return Ok(String::new());
+    } else {
+        s
+    };
+
+    if is_dir {
+        if matches!(stripped, "" | "bin" | "lib" | "share") {
+            return Ok(stripped.to_string());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected directory '{raw}' in bundle archive"),
+        ));
+    }
+
+    if stripped == "manifest.card" {
+        return Ok("manifest.card".to_string());
+    }
+    validate_rel_path(stripped)?;
+    // Enforce flat single-level files inside `bin/<name>`, `lib/<name>`, `share/<name>`.
+    if stripped.matches('/').count() != 1 || stripped.ends_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid bundle file path '{raw}'"),
+        ));
+    }
+    Ok(stripped.to_string())
+}
+
+fn read_exact_or_eof(r: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = r.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+fn skip_tar_payload(file: &mut File, size: u64) -> io::Result<()> {
+    let padded = size.div_ceil(512) * 512;
+    let mut rem = padded;
+    let mut sink = [0u8; 8192];
+    while rem > 0 {
+        let chunk = (rem as usize).min(sink.len());
+        file.read_exact(&mut sink[..chunk])?;
+        rem -= chunk as u64;
+    }
+    Ok(())
+}
+
+fn copy_exact_tar_payload(file: &mut File, dst: &Path, size: u64) -> io::Result<()> {
+    let mut out = File::create(dst)?;
+    let mut rem = size;
+    let mut buf = [0u8; 65536];
+    while rem > 0 {
+        let chunk = (rem as usize).min(buf.len());
+        file.read_exact(&mut buf[..chunk])?;
+        out.write_all(&buf[..chunk])?;
+        rem -= chunk as u64;
+    }
+    let pad_rem = (size % 512) as usize;
+    if pad_rem != 0 {
+        let mut pad = [0u8; 512];
+        file.read_exact(&mut pad[..512 - pad_rem])?;
+    }
+    Ok(())
 }
 
 /// Discover non-core dynamically linked `.so` libraries via `ldd` (skips glibc/ld-linux core).
@@ -656,6 +1207,82 @@ mod tests {
         let err = verify_bundle_dir(&p1.dir, Some(&p1.manifest.bundle_sha256)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("bundle integrity mismatch"), "{err}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tar_export_is_deterministic_and_import_rejects_traversal_symlinks_and_tampering() {
+        let tmp = std::env::temp_dir().join(format!("taut-bundle-tar-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store_a = tmp.join("store-a");
+        let store_b = tmp.join("store-b");
+        let asset = tmp.join("note.txt");
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(&asset, "portable-payload\n").unwrap();
+
+        let packed = pack_bundle(&PackOptions {
+            name: "port-tool".to_string(),
+            binary: PathBuf::from("/bin/true"),
+            store_dir: store_a.clone(),
+            args: None,
+            libs: Vec::new(),
+            assets: vec![asset],
+            bundle_libs: false,
+            verify_card: None,
+            verify_expect: None,
+            memory_max: None,
+            pids_max: None,
+            cpu_max: None,
+        })
+        .expect("pack");
+
+        let tar1 = tmp.join("exp1.tar");
+        let tar2 = tmp.join("exp2.tar");
+        let e1 = export_bundle_tar(&packed.dir, Some(&packed.manifest.bundle_sha256), &tar1)
+            .expect("export 1");
+        let e2 = export_bundle_tar(&packed.dir, Some(&packed.manifest.bundle_sha256), &tar2)
+            .expect("export 2");
+        assert_eq!(e1.archive_sha256, e2.archive_sha256, "exports must be reproducible");
+
+        // Import cleanly into fresh store_b and verify deduplication on second import.
+        let imp1 = import_bundle_tar(&tar1, &store_b, Some(&packed.manifest.bundle_sha256))
+            .expect("import 1");
+        assert!(!imp1.deduplicated);
+        assert_eq!(imp1.manifest.bundle_sha256, packed.manifest.bundle_sha256);
+        let imp2 = import_bundle_tar(&tar1, &store_b, None).expect("import 2");
+        assert!(imp2.deduplicated);
+
+        // 1. Reject symlink entry inside crafted tar (leaving zero staging residue).
+        let store_bad = tmp.join("store-bad");
+        let symlink_tar = tmp.join("symlink.tar");
+        {
+            let mut h = build_ustar_header("share/link", 0, 0o777).unwrap();
+            h[156] = b'2'; // symlink
+            h[148..156].fill(b' ');
+            let cksum: u32 = h.iter().map(|&b| b as u32).sum();
+            h[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+            let mut f = File::create(&symlink_tar).unwrap();
+            f.write_all(&h).unwrap();
+            f.write_all(&[0u8; 1024]).unwrap();
+        }
+        let err = import_bundle_tar(&symlink_tar, &store_bad, None).unwrap_err();
+        assert!(err.to_string().contains("unsafe tar entry type"), "{err}");
+
+        // 2. Reject path traversal entry inside crafted tar.
+        let trav_tar = tmp.join("traversal.tar");
+        {
+            let h = build_ustar_header("../escape.txt", 0, 0o644).unwrap();
+            let mut f = File::create(&trav_tar).unwrap();
+            f.write_all(&h).unwrap();
+            f.write_all(&[0u8; 1024]).unwrap();
+        }
+        let err = import_bundle_tar(&trav_tar, &store_bad, None).unwrap_err();
+        assert!(err.to_string().contains("path traversal"), "{err}");
+
+        // 3. Verify zero staging residue in store_bad after failed imports.
+        let leftover: Vec<_> = fs::read_dir(&store_bad).unwrap().collect();
+        assert!(leftover.is_empty(), "expected zero staging residue, got {leftover:?}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

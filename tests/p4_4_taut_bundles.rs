@@ -152,6 +152,14 @@ fn taut_bundles_pack_verify_run_read_only_and_reject_tampering() {
             "--asset",
             asset_file.to_str().unwrap(),
             "--bundle-libs",
+            "--verify-card",
+            "cat \"$TAUT_BUNDLE_DIR/share/config.txt\"",
+            "--verify-expect",
+            "taut-bundle-asset-42",
+            "--memory-max",
+            "64M",
+            "--pids-max",
+            "16",
         ])
         .output()
         .expect("run second taut pack");
